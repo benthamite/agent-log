@@ -443,8 +443,9 @@ project, then for a session within that project."
 (defcustom agent-log-project-column-max-width 24
   "Project-column width the session browser keeps even when space is short.
 The project column grows to fit the longest project name on display
-whenever the frame has room for that without truncating any
-description.  When it does not, the column is narrowed to the room
+whenever the frame has room for that without truncating any session
+summary.  Sessions still showing their first prompt, because no
+summary exists yet, do not limit the column.  When it does not, the column is narrowed to the room
 left, but never below this many columns, and longer names are
 abbreviated with an ellipsis.  Set to nil to always size the column
 to the longest project name on display."
@@ -2363,6 +2364,7 @@ Projects are sorted by most recent session timestamp."
          (size-width (agent-log--max-session-size-width sessions))
          ;; Each row's description before truncation: the one-line
          ;; summary when the index has one, else the quoted first prompt.
+         ;; Only summaries limit how far the project column may grow.
          (descriptions
           (mapcar
            (lambda (session)
@@ -2411,14 +2413,17 @@ Projects are sorted by most recent session timestamp."
        (cons label (cons session-id meta))))))
 
 (defun agent-log--max-description-width (descriptions)
-  "Return the summary-column width that shows every one of DESCRIPTIONS whole.
-Each element is (KIND . TEXT), where KIND is `summary' or `prompt'; a
-prompt is shown in quotes, which take two more columns."
+  "Return the summary-column width that shows every summary in DESCRIPTIONS whole.
+Each element is (KIND . TEXT), where KIND is `summary' or `prompt'.
+Only summaries count: a prompt stands in for a summary not yet
+generated, can be arbitrarily long, and is truncated regardless, so
+letting it reserve width would keep the project column narrow for no
+gain."
   (let ((max-w 0))
     (dolist (description descriptions max-w)
-      (let ((w (+ (length (cdr description))
-                  (if (eq (car description) 'prompt) 2 0))))
-        (when (> w max-w) (setq max-w w))))))
+      (when (eq (car description) 'summary)
+        (let ((w (length (cdr description))))
+          (when (> w max-w) (setq max-w w)))))))
 
 (defun agent-log--backend-icons (sessions)
   "Return backend icons for SESSIONS, rendering each distinct backend once."
@@ -2485,7 +2490,7 @@ so every row's remaining columns start at the same place."
 (defun agent-log--project-column-width (sessions budget)
   "Return the display width of the project column for SESSIONS.
 The column is as wide as the longest project name when that fits in
-BUDGET, the columns left over once every description is shown whole.
+BUDGET, the columns left over once every summary is shown whole.
 Otherwise it is as wide as BUDGET allows, but never narrower than the
 longest name or `agent-log-project-column-max-width', whichever is
 smaller; when that option is nil the column always fits the longest
