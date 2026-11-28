@@ -7113,23 +7113,53 @@ same width on every row and must be charged against the summary budget."
                     :backend backend))
             projects)))
 
-(ert-deftest agent-log-test-build-candidates/caps-project-column-width ()
-  "Bound the project column so one long name does not pad every row."
-  (let ((sessions (agent-log-test--project-sessions
-                   "/tmp/short"
-                   (concat "/tmp/" (make-string 40 ?z))))
-        (agent-log-project-column-max-width 10)
+(defun agent-log-test--project-labels (sessions max-width frame-width)
+  "Return browser labels for SESSIONS in a FRAME-WIDTH-column frame.
+Bind `agent-log-project-column-max-width' to MAX-WIDTH."
+  (let ((agent-log-project-column-max-width max-width)
         (agent-log-live-session-info-table-function nil)
         (agent-log-live-session-info-function nil))
     (cl-letf (((symbol-function 'agent-log--read-index)
                (lambda () (make-hash-table :test #'equal)))
               ((symbol-function 'agent-log--session-size-label)
-               (lambda (_meta) "1k")))
-      (let ((labels (mapcar #'car (agent-log--build-candidates sessions))))
-        (should (equal (mapcar #'string-width labels)
-                       (make-list 2 (string-width (car labels)))))
-        (should (string-match-p "…" (nth 1 labels)))
-        (should-not (string-match-p (make-string 11 ?z) (nth 1 labels)))))))
+               (lambda (_meta) "1k"))
+              ((symbol-function 'image-type-available-p) #'ignore)
+              ((symbol-function 'frame-width)
+               (lambda (&optional _frame) frame-width)))
+      (mapcar #'car (agent-log--build-candidates sessions)))))
+
+(ert-deftest agent-log-test-build-candidates/caps-project-column-width ()
+  "Bound the project column when a long name would truncate descriptions."
+  (let ((labels (agent-log-test--project-labels
+                 (agent-log-test--project-sessions
+                  "/tmp/short" (concat "/tmp/" (make-string 40 ?z)))
+                 10 40)))
+    (should (equal (mapcar #'string-width labels)
+                   (make-list 2 (string-width (car labels)))))
+    (should (string-match-p "…" (nth 1 labels)))
+    (should-not (string-match-p (make-string 11 ?z) (nth 1 labels)))))
+
+(ert-deftest agent-log-test-build-candidates/widens-project-column-when-room ()
+  "Show a long project name in full when descriptions still fit whole."
+  (let ((labels (agent-log-test--project-labels
+                 (agent-log-test--project-sessions
+                  "/tmp/short" (concat "/tmp/" (make-string 40 ?z)))
+                 10 200)))
+    (should (string-match-p (make-string 40 ?z) (nth 1 labels)))
+    (should-not (string-match-p "…" (nth 1 labels)))
+    (should (string-match-p "\"hello\"" (nth 1 labels)))))
+
+(ert-deftest agent-log-test-build-candidates/widens-project-column-to-room-left ()
+  "Grow the project column only as far as keeps descriptions whole."
+  ;; Other columns take 28 and the quoted description 7, so a 65-column
+  ;; frame leaves 30 for the project: 10 short of the full name.
+  (let ((labels (agent-log-test--project-labels
+                 (agent-log-test--project-sessions
+                  "/tmp/short" (concat "/tmp/" (make-string 40 ?z)))
+                 10 65)))
+    (should (string-match-p "\"hello\"" (nth 1 labels)))
+    (should (string-match-p (make-string 29 ?z) (nth 1 labels)))
+    (should-not (string-match-p (make-string 31 ?z) (nth 1 labels)))))
 
 (ert-deftest agent-log-test-build-candidates/uncapped-project-column-width ()
   "Size the project column to the longest name when no maximum is set."

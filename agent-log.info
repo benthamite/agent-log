@@ -440,13 +440,15 @@ deleted: they remain on disk and can still be opened directly with
 ‘agent-log-open-file’ or ‘agent-log-open-session’.  Add your own
 patterns to hide other transient or uninteresting locations.
 
-   The user option ‘agent-log-project-column-max-width’ bounds the width
-of the project column in the session browser.  The column is normally as
-wide as the longest project name on display, which means a single
-unusually long project directory pads every other row and leaves less
-space for the summary.  Names wider than this option are abbreviated
-with an ellipsis instead.  The default value is ‘24’; set it to ‘nil’ to
-always show every project name in full.
+   The user option ‘agent-log-project-column-max-width’ governs the
+width of the project column in the session browser.  The column grows to
+fit the longest project name on display whenever the frame has room for
+that without truncating any description.  When it does not, the column
+shrinks to the room left, but never below this option's value, and names
+wider than the column are abbreviated with an ellipsis.  This way a
+single unusually long project directory cannot crowd out the summaries.
+The default value is ‘24’; set it to ‘nil’ to always show every project
+name in full.
 
    The user option ‘agent-log-slug-max-length’ sets the maximum length
 of the slug portion of rendered filenames.  The slug is derived from the
@@ -705,9 +707,9 @@ each label grows one parent directory at a time until it is distinct
 (for example, ‘8.1.0-dev/elpaca/sources/codex’ versus
 ‘8.3.0-dev/elpaca/sources/codex’).  This keeps labels short while
 guaranteeing that two distinct project directories never collapse to the
-same entry.  Labels that are still wider than
-‘agent-log-project-column-max-width’ are abbreviated in the browser
-(*note Session browser options: Session browser options.).
+same entry.  Labels that are still too wide for the browser's project
+column are abbreviated there (*note Session browser options: Session
+browser options.).
 
    Selecting a session lazily renders it to a ‘.md’ file if needed, then
 opens the rendered buffer in ‘agent-log-mode’ (*note ‘agent-log-mode’:
@@ -2092,47 +2094,47 @@ Node: Display of thinking and tool sections11966
 Node: Timestamps13761
 Node: Tool output limits14162
 Node: Session browser options15100
-Node: Live updates18389
-Node: Summary generation (1)19206
-Node: AI search options23519
-Node: Commands25835
-Node: Session browsing26162
-Node: Rendered directory33956
-Node: Sync and rendering34530
-Node: Navigation37362
-Node: Section visibility37930
-Node: Copying38802
-Node: Summary generation39280
-Node: Automatic sync and summarization on session end42923
-Node: Session rename49222
-Node: AI search51318
-Node: Session resumption54802
-Node: Agent integration57344
-Node: Secret redaction64276
-Node: Coverage65443
-Node: Integration66725
-Node: Commands (1)68600
-Node: User options (1)72392
-Node: agent-log-mode76422
-Node: agent-log-search-mode78489
-Node: Transient menu79351
-Node: How it works80963
-Node: Backend architecture81230
-Node: Data sources83258
-Node: Claude Code83532
-Node: Codex86430
-Node: Rendered directory structure89379
-Node: Rendering pipeline91805
-Node: Live update mechanism93916
-Node: Troubleshooting94628
-Node: No sessions found94857
-Node: Rendered files not updating95369
-Node: Live updates not working95882
-Node: Development96336
-Node: License96633
-Node: Indices96761
-Node: Function index96898
-Node: Variable index99389
+Node: Live updates18508
+Node: Summary generation (1)19325
+Node: AI search options23638
+Node: Commands25954
+Node: Session browsing26281
+Node: Rendered directory34056
+Node: Sync and rendering34630
+Node: Navigation37462
+Node: Section visibility38030
+Node: Copying38902
+Node: Summary generation39380
+Node: Automatic sync and summarization on session end43023
+Node: Session rename49322
+Node: AI search51418
+Node: Session resumption54902
+Node: Agent integration57444
+Node: Secret redaction64376
+Node: Coverage65543
+Node: Integration66825
+Node: Commands (1)68700
+Node: User options (1)72492
+Node: agent-log-mode76522
+Node: agent-log-search-mode78589
+Node: Transient menu79451
+Node: How it works81063
+Node: Backend architecture81330
+Node: Data sources83358
+Node: Claude Code83632
+Node: Codex86530
+Node: Rendered directory structure89479
+Node: Rendering pipeline91905
+Node: Live update mechanism94016
+Node: Troubleshooting94728
+Node: No sessions found94957
+Node: Rendered files not updating95469
+Node: Live updates not working95982
+Node: Development96436
+Node: License96733
+Node: Indices96861
+Node: Function index96998
+Node: Variable index99489
 
 End Tag Table
 

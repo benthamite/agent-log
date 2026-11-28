@@ -441,11 +441,13 @@ project, then for a session within that project."
   :type 'boolean)
 
 (defcustom agent-log-project-column-max-width 24
-  "Maximum display width of the project column in the session browser.
-Longer project names are abbreviated with an ellipsis, so that a few
-unusually long project directories do not pad every row and crowd out
-the summary column.  Set to nil to always size the column to the longest
-project name on display."
+  "Project-column width the session browser keeps even when space is short.
+The project column grows to fit the longest project name on display
+whenever the frame has room for that without truncating any
+description.  When it does not, the column is narrowed to the room
+left, but never below this many columns, and longer names are
+abbreviated with an ellipsis.  Set to nil to always size the column
+to the longest project name on display."
   :type '(choice (const :tag "No maximum" nil)
                  (integer :tag "Columns")))
 
@@ -2358,19 +2360,35 @@ Projects are sorted by most recent session timestamp."
          (icons (agent-log--backend-icons sessions))
          (live-states (agent-log--session-live-states sessions))
          (live-width (agent-log--max-live-tag-width live-states))
-         (proj-width (agent-log--max-project-width sessions))
          (size-width (agent-log--max-session-size-width sessions))
+         ;; Each row's description before truncation: the one-line
+         ;; summary when the index has one, else the quoted first prompt.
+         (descriptions
+          (mapcar
+           (lambda (session)
+             (if-let* ((entry (gethash (car session) index))
+                       (oneline (plist-get entry :summary-oneline)))
+                 (cons 'summary oneline)
+               (cons 'prompt (agent-log--normalize-whitespace
+                              (plist-get (cdr session) :display)))))
+           sessions))
          ;; Icon column: SVG renders as 1 char, text fallback is typically 2.
          (icon-width (if (image-type-available-p 'svg) 1 2))
-         ;; icon + gap + live tag + date + project + size + inter-column gaps
-         (fixed-cols (+ icon-width 1 live-width 16 2 proj-width 2 size-width 2))
+         ;; icon + gap + live tag + date + size + inter-column gaps,
+         ;; plus the trailing column reserved after the summary
+         (other-cols (+ icon-width 1 live-width 16 2 2 size-width 2 1))
+         (proj-width (agent-log--project-column-width
+                      sessions
+                      (- (frame-width) other-cols
+                         (agent-log--max-description-width descriptions))))
          ;; Ensure the summary column is wide enough to be useful even
          ;; in narrow frames; below ~20 chars summaries become unreadable.
-         (summary-width (max 20 (- (frame-width) fixed-cols 1)))
+         (summary-width (max 20 (- (frame-width) other-cols proj-width)))
          (fmt (format "%%s  %%s  %%%ds  %%s" size-width)))
     (cl-loop
      for session in sessions
      for live in live-states
+     for description in descriptions
      collect
      (let* ((session-id (car session))
             (meta (cdr session))
@@ -2382,21 +2400,25 @@ Projects are sorted by most recent session timestamp."
             (project (agent-log--project-field
                       (plist-get meta :project) proj-width))
             (size (agent-log--session-size-label meta))
-            (index-entry (gethash session-id index))
-            (oneline (when index-entry
-                       (plist-get index-entry :summary-oneline)))
-            (body (if oneline
-                      (format fmt date project size
-                              (agent-log--truncate-string
-                               oneline summary-width))
-                    (let ((display (agent-log--normalize-whitespace
-                                    (plist-get meta :display))))
-                      (format fmt date project size
-                              (concat "\"" (agent-log--truncate-string
-                                            display (- summary-width 2))
-                                      "\"")))))
+            (text (cdr description))
+            (body (format fmt date project size
+                          (if (eq (car description) 'summary)
+                              (agent-log--truncate-string text summary-width)
+                            (concat "\"" (agent-log--truncate-string
+                                          text (- summary-width 2))
+                                    "\""))))
             (label (concat icon " " live-tag body)))
        (cons label (cons session-id meta))))))
+
+(defun agent-log--max-description-width (descriptions)
+  "Return the summary-column width that shows every one of DESCRIPTIONS whole.
+Each element is (KIND . TEXT), where KIND is `summary' or `prompt'; a
+prompt is shown in quotes, which take two more columns."
+  (let ((max-w 0))
+    (dolist (description descriptions max-w)
+      (let ((w (+ (length (cdr description))
+                  (if (eq (car description) 'prompt) 2 0))))
+        (when (> w max-w) (setq max-w w))))))
 
 (defun agent-log--backend-icons (sessions)
   "Return backend icons for SESSIONS, rendering each distinct backend once."
@@ -2460,10 +2482,14 @@ so every row's remaining columns start at the same place."
   "Return the bracketed state label for LIVE."
   (format "[%s]" (plist-get live :state)))
 
-(defun agent-log--max-project-width (sessions)
+(defun agent-log--project-column-width (sessions budget)
   "Return the display width of the project column for SESSIONS.
-This is the width of the longest project name, bounded by
-`agent-log-project-column-max-width' when that is non-nil."
+The column is as wide as the longest project name when that fits in
+BUDGET, the columns left over once every description is shown whole.
+Otherwise it is as wide as BUDGET allows, but never narrower than the
+longest name or `agent-log-project-column-max-width', whichever is
+smaller; when that option is nil the column always fits the longest
+name."
   (let ((max-w 0))
     (dolist (session sessions)
       (let* ((project (agent-log--short-project
@@ -2471,7 +2497,7 @@ This is the width of the longest project name, bounded by
              (w (string-width project)))
         (when (> w max-w) (setq max-w w))))
     (if agent-log-project-column-max-width
-        (min max-w agent-log-project-column-max-width)
+        (min max-w (max budget agent-log-project-column-max-width))
       max-w)))
 
 (defun agent-log--max-session-size-width (sessions)
