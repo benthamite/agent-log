@@ -1008,7 +1008,8 @@ new size into it (for batch operations); otherwise write to disk."
                 (list :type "custom-title"
                       :customTitle (agent-log-claude--sanitize-for-json title)
                       :sessionId (agent-log-claude--sanitize-for-json session-id)))))
-    (write-region (concat entry "\n") nil jsonl-file t 'quiet)
+    (let ((coding-system-for-write 'binary))
+      (write-region (concat entry "\n") nil jsonl-file t 'quiet))
     (when-let* ((new-size (file-attribute-size (file-attributes jsonl-file))))
       (let ((props (list :jsonl-size new-size :custom-title t)))
         (if index

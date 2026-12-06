@@ -854,6 +854,27 @@ EXTRA is a plist of further top-level fields."
                             :updated-timestamp)
                  (agent-log--iso-to-epoch-ms "2026-01-01T00:00:00.000Z"))))))
 
+;; `write-region' encodes a string with the current buffer's coding system,
+;; and `json-serialize' returns UTF-8 bytes.
+(ert-deftest agent-log-test-claude-append-custom-title/writes-utf-8-bytes ()
+  "A title outside ASCII is appended as UTF-8 whatever the buffer's coding."
+  (agent-log-test--with-claude-store
+    (let ((file (agent-log-test--write-transcript
+                 "-p" agent-log-test--uuid-a
+                 (agent-log-test--transcript-line
+                  "/p" "2026-01-01T00:00:00.000Z" "prompt"))))
+      (with-temp-buffer
+        (setq buffer-file-coding-system 'iso-latin-1)
+        (agent-log-claude--append-custom-title
+         file agent-log-test--uuid-a "‘x’ café" (make-hash-table :test #'equal)))
+      (should (equal (with-temp-buffer
+                       (let ((coding-system-for-read 'utf-8))
+                         (insert-file-contents file))
+                       (goto-char (point-max))
+                       (forward-line -1)
+                       (gethash "customTitle" (json-parse-buffer)))
+                     "‘x’ café")))))
+
 (ert-deftest agent-log-test-claude-read-sessions/applies-resume-filters ()
   "Each transcript `claude --resume' leaves out stays out of the list."
   (agent-log-test--with-claude-store
@@ -6745,6 +6766,36 @@ point per character and overflowed the matcher on long JSONL lines."
          (text (concat "-----BEG" "IN RSA " marker
                        (make-string 2000000 ?a))))
     (should (equal (agent-log-redact-text text) text))))
+
+;; `json-serialize' returns UTF-8 bytes; a redacted line must come back as
+;; the characters the buffer holds.
+(ert-deftest agent-log-test-redact-scrub-jsonl-line/returns-characters ()
+  "A redacted line is a multibyte string that keeps text outside ASCII."
+  (let* ((agent-log-redact-extra-patterns '(("SECRET-[0-9]+" . "test-secret")))
+         (new (agent-log-redact--scrub-jsonl-line
+               "{\"text\":\"‘x’ café SECRET-123\"}")))
+    (should (multibyte-string-p new))
+    (should (string-prefix-p "‘x’ café "
+                             (gethash "text" (json-parse-string new))))
+    (should-not (string-search "SECRET-123" new))))
+
+(ert-deftest agent-log-test-redact-scrub-jsonl-file/writes-utf-8-bytes ()
+  "A redacted file is valid UTF-8 that keeps text outside ASCII."
+  (let ((agent-log-redact-extra-patterns '(("SECRET-[0-9]+" . "test-secret")))
+        (file (make-temp-file "agent-log-redact-" nil ".jsonl")))
+    (unwind-protect
+        (progn
+          (let ((coding-system-for-write 'utf-8-unix))
+            (write-region "{\"text\":\"‘x’ café SECRET-123\"}\n{\"t\":\"né\"}\n"
+                          nil file nil 'silent))
+          (should (agent-log-redact--scrub-jsonl-file file))
+          (with-temp-buffer
+            (let ((coding-system-for-read 'utf-8))
+              (insert-file-contents file))
+            (should (string-prefix-p "‘x’ café "
+                                     (gethash "text" (json-parse-buffer))))
+            (should (equal (gethash "t" (json-parse-buffer)) "né"))))
+      (delete-file file))))
 
 (ert-deftest agent-log-test-redact-scrub-jsonl/continues-past-failed-file ()
   "Scrub the files after one that errors and return the failed one."

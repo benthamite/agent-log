@@ -573,9 +573,11 @@ returned unchanged so malformed or truncated entries survive scrubbing."
                                        :false-object :false))
                (new (agent-log-redact--walk-json-strings obj)))
           (if agent-log-redact--walk-changed
-              (json-serialize new
-                              :null-object nil
-                              :false-object :false)
+              (decode-coding-string
+               (json-serialize new
+                               :null-object nil
+                               :false-object :false)
+               'utf-8)
             line))
       (error line))))
 
