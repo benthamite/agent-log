@@ -2614,7 +2614,13 @@ agent-log format (e.g. Codex envelopes to flat entries)."
   "Read FILE and return a list of non-empty lines."
   (with-temp-buffer
     (insert-file-contents file)
-    (split-string (buffer-string) "\n" t)))
+    (let (lines)
+      (while (not (eobp))
+        (let ((end (line-end-position)))
+          (unless (= (point) end)
+            (push (buffer-substring-no-properties (point) end) lines)))
+        (forward-line 1))
+      (nreverse lines))))
 
 (defun agent-log--read-file-head-lines (file bytes)
   "Return the complete non-empty lines in the first BYTES of FILE.
@@ -3353,12 +3359,31 @@ Only summary-relevant lines are parsed, and extraction stops once
 `agent-log-summary-max-content-length' has been reached."
   (agent-log--conversation-text-from-file-1 file backend t))
 
+(defvar agent-log--batch-fingerprint-cache nil
+  "Conversation text cached only during a single session summary job.")
+
 (defun agent-log--conversation-text-from-file-full (file backend)
   "Extract all summary-relevant conversation text from JSONL FILE.
 Unlike `agent-log--conversation-text-from-file', this does not stop at
 `agent-log-summary-max-content-length'.  Use this for freshness
 fingerprints so resumed work appended to a long session is detected."
-  (agent-log--conversation-text-from-file-1 file backend nil))
+  (if (not agent-log--batch-fingerprint-cache)
+      (agent-log--conversation-text-from-file-1 file backend nil)
+    (let* ((state (agent-log--fingerprint-state file))
+           (key (list file backend state)))
+      (or (gethash key agent-log--batch-fingerprint-cache)
+          (let ((text (agent-log--conversation-text-from-file-1 file backend nil)))
+            (when (and state (equal state (agent-log--fingerprint-state file)))
+              (puthash key text agent-log--batch-fingerprint-cache))
+            text)))))
+
+(defun agent-log--fingerprint-state (file)
+  "Return the identity and change times of FILE, excluding access time."
+  (when-let* ((attrs (file-attributes file)))
+    (list (file-attribute-file-identifier attrs)
+          (file-attribute-size attrs)
+          (file-attribute-modification-time attrs)
+          (file-attribute-status-change-time attrs))))
 
 (defun agent-log--conversation-text-from-file-1 (file backend bounded)
   "Extract summary-relevant conversation text from JSONL FILE.
@@ -3403,11 +3428,13 @@ returns nil."
       (set-buffer-multibyte nil)
       (while (and (not done)
                   (or (null continue-p) (funcall continue-p)))
+        ;; A single tool result can span thousands of chunks.  Its previous
+        ;; chunks have already been searched for a newline.
+        (goto-char (point-max))
         (let* ((inserted (cadr (insert-file-contents-literally
                                 file nil offset (+ offset chunk-size))))
                (eof (< inserted chunk-size)))
           (setq offset (+ offset inserted))
-          (goto-char (point-min))
           (while (and (not done)
                       (or (null continue-p) (funcall continue-p))
                       (search-forward "\n" nil t))
@@ -4263,7 +4290,8 @@ When the backend is named KEY-BACKEND and KEY is non-nil, give it KEY."
 (defun agent-log--batch-summarize-session (session-id)
   "Summarize SESSION-ID and wait for completion in batch Emacs."
   (agent-log--require-summary-method)
-  (let ((agent-log-auto-summarize-sessions t)
+  (let ((agent-log--batch-fingerprint-cache (make-hash-table :test #'equal))
+        (agent-log-auto-summarize-sessions t)
         (agent-log--summarize-active nil)
         (agent-log--summarize-blocked-reason nil)
         (agent-log--summarize-failures 0))

@@ -7376,5 +7376,56 @@ backend as registered by agent."
       (agent-log--resume-session agent-log-claude--instance "sid-9")
       (should direct))))
 
+(ert-deftest agent-log-test-large-jsonl-lines ()
+  "Keep split UTF-8 and the final unterminated entry intact."
+  (let ((lines (list (concat (make-string 65535 ?a) "Ω" (make-string 170000 ?x))
+                     "second" "last"))
+        (file (make-temp-file "agent-log-lines-"))
+        seen)
+    (unwind-protect
+        (progn
+          (with-temp-file file (insert (string-join lines "\n")))
+          (agent-log--map-jsonl-lines file (lambda (line) (push line seen)))
+          (should (equal (nreverse seen) lines)))
+      (delete-file file))))
+
+(ert-deftest agent-log-test-reuse-only-stable-fingerprint ()
+  "Reuse one reading per snapshot and notice an append."
+  (let ((file (make-temp-file "agent-log-cache-"))
+        (agent-log--batch-fingerprint-cache (make-hash-table :test #'equal))
+        (calls 0))
+    (unwind-protect
+        (cl-letf (((symbol-function 'agent-log--conversation-text-from-file-1)
+                   (lambda (&rest _) (cl-incf calls))))
+          (dotimes (_ 2)
+            (should (= 1 (agent-log--conversation-text-from-file-full file nil))))
+          (write-region "new" nil file t 'quiet)
+          (should (= 2 (agent-log--conversation-text-from-file-full file nil))))
+      (delete-file file))))
+
+(ert-deftest agent-log-test-scrub-verified-lines ()
+  "Recheck incomplete lines, edits, forced scans and changed settings."
+  (agent-log-test--with-scrub-root
+    (let* ((file (expand-file-name "large.jsonl" root))
+           (line (make-string 1048577 ?x))
+           (calls 0))
+      (cl-letf (((symbol-function 'agent-log-redact--scrub-jsonl-line)
+                 (lambda (text) (cl-incf calls) text)))
+        (with-temp-file file (insert line "\npart"))
+        (should-not (agent-log-redact-scrub-jsonl))
+        (should (= calls 2))
+        (write-region "ial\n" nil file t 'quiet)
+        (should-not (agent-log-redact-scrub-jsonl))
+        (should (= calls 3))
+        (aset line 0 ?y)
+        (with-temp-file file (insert line "\npartial\n"))
+        (should-not (agent-log-redact-scrub-jsonl))
+        (should (= calls 5))
+        (should-not (agent-log-redact-scrub-jsonl t))
+        (should (= calls 7))
+        (let ((agent-log-redact-extra-patterns '(("unique" . "marker"))))
+          (should-not (agent-log-redact-scrub-jsonl)))
+        (should (= calls 9))))))
+
 (provide 'agent-log-test)
 ;;; agent-log-test.el ends here
