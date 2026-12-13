@@ -6797,6 +6797,36 @@ point per character and overflowed the matcher on long JSONL lines."
             (should (equal (gethash "t" (json-parse-buffer)) "né"))))
       (delete-file file))))
 
+(ert-deftest agent-log-test-redact-scrub-jsonl-file/leaves-open-file-alone ()
+  "A file a running program has open is neither rewritten nor replaced."
+  (let* ((agent-log-redact-extra-patterns '(("SECRET-[0-9]+" . "test-secret")))
+         (file (make-temp-file "agent-log-redact-" nil ".jsonl"))
+         (text "{\"text\":\"SECRET-123\"}\n")
+         (holder nil))
+    (unwind-protect
+        (progn
+          (write-region text nil file nil 'silent)
+          (setq holder (start-process "agent-log-test-holder" nil
+                                      "tail" "-f" file))
+          (with-timeout (5 (error "The holder never opened the file"))
+            (while (not (agent-log-redact--file-open-p file))
+              (sleep-for 0.05)))
+          (let ((inode (file-attribute-inode-number (file-attributes file))))
+            (should (eq (agent-log-redact--scrub-jsonl-file file) 'in-use))
+            (should (eq (agent-log-redact--try-scrub-jsonl-file file) 'in-use))
+            (should (equal (file-attribute-inode-number (file-attributes file))
+                           inode)))
+          (should (equal (with-temp-buffer (insert-file-contents file)
+                                           (buffer-string))
+                         text))
+          (delete-process holder)
+          (with-timeout (5 (error "The holder never let go of the file"))
+            (while (agent-log-redact--file-open-p file)
+              (sleep-for 0.05)))
+          (should (eq (agent-log-redact--try-scrub-jsonl-file file) 'changed)))
+      (when (process-live-p holder) (delete-process holder))
+      (delete-file file))))
+
 (ert-deftest agent-log-test-redact-scrub-jsonl/continues-past-failed-file ()
   "Scrub the files after one that errors and return the failed one."
   (let* ((root (make-temp-file "agent-log-redact-" t))

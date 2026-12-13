@@ -1499,7 +1499,11 @@ rescan.
    ‘agent-log-redact-active-session-seconds’ controls how
 recently-modified a .jsonl must be before the scrubber skips it.
 Default 300 (five minutes).  Prevents racing with a session that is
-still writing.
+still writing.  A file that a running program still has open is left
+alone whatever its age, and tried again on the next run: rewriting gives
+the name to a new file, and a program such as Codex's app server, which
+keeps a live session's transcript open, would go on writing to the old
+one where nothing else can read it.
 
    ‘agent-log-auto-redact-sessions’, when non-nil, scrubs JSONL
 automatically after each Claude Code session ends.  The option belongs
@@ -2016,7 +2020,7 @@ File: agent-log.info,  Node: Variable index,  Prev: Function index,  Up: Indices
 
 * agent-log-active-backends:             Backend configuration.
                                                                (line  6)
-* agent-log-auto-redact-sessions:        User options (1).     (line 50)
+* agent-log-auto-redact-sessions:        User options (1).     (line 54)
 * agent-log-auto-rename-sessions:        Session rename.       (line  6)
 * agent-log-auto-summarize-sessions:     Automatic sync and summarization on session end.
                                                                (line  6)
@@ -2116,26 +2120,26 @@ Node: Coverage65650
 Node: Integration66932
 Node: Commands (1)68807
 Node: User options (1)72599
-Node: agent-log-mode76629
-Node: agent-log-search-mode78696
-Node: Transient menu79558
-Node: How it works81170
-Node: Backend architecture81437
-Node: Data sources83465
-Node: Claude Code83739
-Node: Codex86637
-Node: Rendered directory structure89586
-Node: Rendering pipeline92012
-Node: Live update mechanism94123
-Node: Troubleshooting94835
-Node: No sessions found95064
-Node: Rendered files not updating95576
-Node: Live updates not working96089
-Node: Development96543
-Node: License96840
-Node: Indices96968
-Node: Function index97105
-Node: Variable index99596
+Node: agent-log-mode76935
+Node: agent-log-search-mode79002
+Node: Transient menu79864
+Node: How it works81476
+Node: Backend architecture81743
+Node: Data sources83771
+Node: Claude Code84045
+Node: Codex86943
+Node: Rendered directory structure89892
+Node: Rendering pipeline92318
+Node: Live update mechanism94429
+Node: Troubleshooting95141
+Node: No sessions found95370
+Node: Rendered files not updating95882
+Node: Live updates not working96395
+Node: Development96849
+Node: License97146
+Node: Indices97274
+Node: Function index97411
+Node: Variable index99902
 
 End Tag Table
 

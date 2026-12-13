@@ -428,7 +428,8 @@ with a failure status."
          (agent-log-redact--prefixes (make-hash-table :test #'equal))
          (cutoff (plist-get state :cutoff))
          (retry (plist-get state :failed))
-         (total 0) (scanned 0) (skipped 0) (changed 0) (failed nil))
+         (total 0) (scanned 0) (skipped 0) (changed 0) (failed nil)
+         (in-use nil))
     (dolist (record (plist-get state :prefixes))
       (puthash (car record) (cdr record) agent-log-redact--prefixes))
     (dolist (root agent-log-redact-jsonl-roots)
@@ -445,11 +446,13 @@ with a failure status."
               (cl-incf scanned)
               (pcase (agent-log-redact--try-scrub-jsonl-file file)
                 ('changed (cl-incf changed))
+                ('in-use (push file in-use))
                 ('failed (push file failed))))))))
     (agent-log-redact--write-scrub-state
-     (- started agent-log-redact-active-session-seconds) failed)
-    (message "agent-log-redact: total=%d scanned=%d skipped=%d changed=%d failed=%d"
-             total scanned skipped changed (length failed))
+     (- started agent-log-redact-active-session-seconds)
+     (append failed in-use))
+    (message "agent-log-redact: total=%d scanned=%d skipped=%d changed=%d in-use=%d failed=%d"
+             total scanned skipped changed (length in-use) (length failed))
     (nreverse failed)))
 
 (defun agent-log-redact--settings-hash ()
@@ -501,11 +504,16 @@ when it was recorded under different redaction settings."
     records))
 
 (defun agent-log-redact--try-scrub-jsonl-file (file)
-  "Scrub FILE and return `changed', `unchanged' or `failed'.
-An error is reported with FILE's name and turned into `failed', so one
-unscrubbable file does not stop the scrub of the files after it."
+  "Scrub FILE and return `changed', `unchanged', `in-use' or `failed'.
+`in-use' is a file left alone because a running program has it open;
+the next run tries it again.  An error is reported with FILE's name and
+turned into `failed', so one unscrubbable file does not stop the scrub
+of the files after it."
   (condition-case err
-      (if (agent-log-redact--scrub-jsonl-file file) 'changed 'unchanged)
+      (pcase (agent-log-redact--scrub-jsonl-file file)
+        ('in-use 'in-use)
+        ('nil 'unchanged)
+        (_ 'changed))
     (error
      (message "agent-log-redact: failed to scrub %s: %s"
               file (truncate-string-to-width
@@ -527,7 +535,14 @@ unscrubbable file does not stop the scrub of the files after it."
 Returns non-nil when the file content changed.  Writes to a sibling
 temporary file and atomically renames on success, so a crash mid-write
 cannot corrupt the original.  Locking is disabled for the write so
-concurrent scrubber runs cannot deadlock on stale lockfiles."
+concurrent scrubber runs cannot deadlock on stale lockfiles.
+
+The rename gives FILE's name to a new file.  A program that still has
+the old one open, as Codex's app server keeps a live session's
+transcript, would go on writing to a file nobody else can read: on 13
+Dec 2026 a session idle for eight minutes lost its later turns from
+every reader that way.  So when the content would change and a program
+has FILE open, leave it alone and return `in-use'."
   (let ((changed nil)
         (tmp (concat file ".redact-tmp"))
         (create-lockfiles nil))
@@ -540,12 +555,21 @@ concurrent scrubber runs cannot deadlock on stale lockfiles."
         (save-restriction
           (narrow-to-region (agent-log-redact--verified-start file) (point-max))
           (setq changed (agent-log-redact--scrub-jsonl-buffer)))
-        (agent-log-redact--remember-prefix file)
-        (when changed
+        (when (and changed (agent-log-redact--file-open-p file))
+          (setq changed 'in-use))
+        (unless (eq changed 'in-use)
+          (agent-log-redact--remember-prefix file))
+        (when (eq changed t)
           (write-region (point-min) (point-max) tmp nil 'quiet))))
-    (when changed
+    (when (eq changed t)
       (rename-file tmp file t))
     changed))
+
+(defun agent-log-redact--file-open-p (file)
+  "Return non-nil when a running program has FILE open.
+Ask lsof, which exits with status 0 only when it found one."
+  (eq 0 (call-process (or (executable-find "lsof") "/usr/sbin/lsof")
+                      nil nil nil "-t" "--" (expand-file-name file))))
 
 (defun agent-log-redact--verified-start (file)
   "Return the first character of FILE still requiring inspection.
