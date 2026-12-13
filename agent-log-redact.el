@@ -394,9 +394,6 @@ any new content through the advice-based redactor."
              scanned changed)))
 
 ;;;###autoload
-(defvar agent-log-redact--prefixes nil
-  "Verified complete-line boundaries and hashes for large session logs.")
-
 (defun agent-log-redact-scrub-jsonl (&optional full)
   "Redact secrets in source .jsonl files under the configured roots.
 Walks every directory listed in `agent-log-redact-jsonl-roots'
@@ -425,13 +422,10 @@ with a failure status."
   (interactive "P")
   (let* ((started (float-time))
          (state (unless full (agent-log-redact--read-scrub-state)))
-         (agent-log-redact--prefixes (make-hash-table :test #'equal))
          (cutoff (plist-get state :cutoff))
          (retry (plist-get state :failed))
          (total 0) (scanned 0) (skipped 0) (changed 0) (failed nil)
          (in-use nil))
-    (dolist (record (plist-get state :prefixes))
-      (puthash (car record) (cdr record) agent-log-redact--prefixes))
     (dolist (root agent-log-redact-jsonl-roots)
       (let ((dir (expand-file-name root)))
         (when (file-directory-p dir)
@@ -489,19 +483,8 @@ when it was recorded under different redaction settings."
     (with-temp-file file
       (prin1 (list :cutoff cutoff
                    :settings (agent-log-redact--settings-hash)
-                   :prefixes (agent-log-redact--prefix-records)
                    :failed failed)
              (current-buffer)))))
-
-(defun agent-log-redact--prefix-records ()
-  "Return the large-file checkpoints for the next incremental scrub."
-  (let (records)
-    (when agent-log-redact--prefixes
-      (maphash (lambda (file checkpoint)
-                 (when (file-exists-p file)
-                   (push (cons file checkpoint) records)))
-               agent-log-redact--prefixes))
-    records))
 
 (defun agent-log-redact--try-scrub-jsonl-file (file)
   "Scrub FILE and return `changed', `unchanged', `in-use' or `failed'.
@@ -552,13 +535,10 @@ has FILE open, leave it alone and return `in-use'."
       (let ((coding-system-for-read 'utf-8-unix)
             (coding-system-for-write 'utf-8-unix))
         (insert-file-contents file)
-        (save-restriction
-          (narrow-to-region (agent-log-redact--verified-start file) (point-max))
-          (setq changed (agent-log-redact--scrub-jsonl-buffer)))
+        (let ((scrubbed (agent-log-redact--scrub-jsonl-buffer)))
+          (setq changed scrubbed))
         (when (and changed (agent-log-redact--file-open-p file))
           (setq changed 'in-use))
-        (unless (eq changed 'in-use)
-          (agent-log-redact--remember-prefix file))
         (when (eq changed t)
           (write-region (point-min) (point-max) tmp nil 'quiet))))
     (when (eq changed t)
@@ -570,30 +550,6 @@ has FILE open, leave it alone and return `in-use'."
 Ask lsof, which exits with status 0 only when it found one."
   (eq 0 (call-process (or (executable-find "lsof") "/usr/sbin/lsof")
                       nil nil nil "-t" "--" (expand-file-name file))))
-
-(defun agent-log-redact--verified-start (file)
-  "Return the first character of FILE still requiring inspection.
-Trust only complete lines whose entire prefix still matches its checksum."
-  (let* ((record (and agent-log-redact--prefixes
-                      (gethash file agent-log-redact--prefixes)))
-         (end (car-safe record)))
-    (if (and (integerp end) (< (point-min) end) (<= end (point-max))
-             (eq (char-before end) ?\n)
-             (equal (cdr record)
-                    (secure-hash 'sha256 (current-buffer) (point-min) end)))
-        end
-      (point-min))))
-
-(defun agent-log-redact--remember-prefix (file)
-  "Remember the scrubbed portion of FILE through the last complete line."
-  (when agent-log-redact--prefixes
-    (goto-char (point-max))
-    (let ((end (line-beginning-position)))
-      (if (> end (* 1024 1024))
-          (puthash file (cons end (secure-hash 'sha256 (current-buffer)
-                                               (point-min) end))
-                   agent-log-redact--prefixes)
-        (remhash file agent-log-redact--prefixes)))))
 
 (defun agent-log-redact--scrub-jsonl-buffer ()
   "Redact string values in each JSONL line of the current buffer.
