@@ -2350,6 +2350,21 @@ refresh from noticing until the file changed again."
                         path agent-log-test--claude-backend)
                        "User: hello\n\n"))))))
 
+(ert-deftest agent-log-test-conversation-text-from-file/long-record ()
+  "Keep a message spanning several reads and the next unterminated line."
+  (agent-log-test--with-temp-dir
+    (let* ((prefix "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"")
+           ;; Split the two bytes of Ω across the first read boundary.
+           (text (concat (make-string (- 65535 (length prefix)) ?a)
+                         "Ω" (make-string 170000 ?b)))
+           (lines (list (concat prefix text "\"}}") (concat prefix "next\"}}")))
+           (file (agent-log-test--write-file "long.jsonl" (string-join lines "\n")))
+           (expected (concat "User: " text "\n\nUser: next\n\n"))
+           (actual (agent-log--conversation-text-from-file-full
+                    file agent-log-test--claude-backend)))
+      (should (= (length actual) (length expected)))
+      (should (string= actual expected)))))
+
 (ert-deftest agent-log-test-conversation-text-from-file/claude-spaced-json ()
   "Extracts Claude conversation text from JSON with spaces."
   (agent-log-test--with-temp-dir

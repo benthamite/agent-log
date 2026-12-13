@@ -3403,11 +3403,13 @@ returns nil."
       (set-buffer-multibyte nil)
       (while (and (not done)
                   (or (null continue-p) (funcall continue-p)))
+        ;; Append after the partial line.  Its bytes have already been
+        ;; searched, so resume the newline search at the first new byte.
+        (goto-char (point-max))
         (let* ((inserted (cadr (insert-file-contents-literally
                                 file nil offset (+ offset chunk-size))))
                (eof (< inserted chunk-size)))
           (setq offset (+ offset inserted))
-          (goto-char (point-min))
           (while (and (not done)
                       (or (null continue-p) (funcall continue-p))
                       (search-forward "\n" nil t))
