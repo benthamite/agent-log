@@ -27,11 +27,14 @@
 ;; reference to `agent' lives here, and only public `agent' API is
 ;; used: `agent-session', `agent-session-id', `agent-session-backend',
 ;; `agent-session-buffers', `agent-session-display-state',
-;; `agent-backend', `agent-session-create', `agent-start-session', and
-;; the `agent-session-annotation-functions' rendering hook.  Loading
+;; `agent-backend', `agent-session-create', `agent-start-session',
+;; `agent-name-sessions', and the `agent-session-annotation-functions'
+;; and `agent-session-name-functions' hooks.  Loading
 ;; this file adds its own annotation function to that hook, leaving any
 ;; other integration's in place; the switcher takes the first non-nil
-;; answer.  Agent Log backend keys equal agent backend symbols, so no
+;; answer.  The bridge also hands `agent' the name each summary gives its
+;; session, through `agent-session-name-functions' and
+;; `agent-name-sessions'.  Agent Log backend keys equal agent backend symbols, so no
 ;; mapping is needed.
 
 ;;; Code:
@@ -140,6 +143,55 @@ held."
   :set (lambda (sym val)
          (set-default sym val)
          (agent-log-agent--update-oneline-refresh-timer)))
+
+(defun agent-log-agent--refresh-onelines-if-idle ()
+  "Refresh the session caches unless the idle timer is about to.
+A summary that arrives once Emacs has been idle for longer than
+`agent-log-oneline-refresh-idle-delay' would otherwise wait for the next
+idle period, because a repeating idle timer runs once in each.  During
+activity nothing is done, so typing never waits for the index."
+  (when (agent-log-agent--oneline-refresh-enabled-p)
+    (when-let* ((idle (current-idle-time))
+                ((time-less-p agent-log-oneline-refresh-idle-delay idle)))
+      (agent-log-refresh-session-onelines))))
+
+(add-hook 'agent-log-summary-worker-finished-hook
+          #'agent-log-agent--refresh-onelines-if-idle)
+
+;;;; Session names
+
+(defun agent-log-agent--session-name (buffer)
+  "Return the name the summary of BUFFER's session gave it, or nil."
+  (when-let* ((session (agent-session buffer))
+              (session-id (agent-session-id session)))
+    (agent-log-session-name session-id)))
+
+(defun agent-log-agent--offer-session-names (offer)
+  "Offer `agent' the names of sessions when OFFER is non-nil, else stop.
+While the offer stands, `agent' starts a session without asking for its
+name, so it stands only while summaries are generated automatically."
+  (if offer
+      (add-hook 'agent-session-name-functions #'agent-log-agent--session-name)
+    (remove-hook 'agent-session-name-functions
+                 #'agent-log-agent--session-name)))
+
+(defun agent-log-agent--watch-auto-summarize (_symbol value operation where)
+  "Offer session names according to VALUE, the new setting of auto-summaries.
+For `add-variable-watcher'.  OPERATION and WHERE are as described there;
+only setting the global value counts."
+  (when (and (eq operation 'set) (null where))
+    (agent-log-agent--offer-session-names value)))
+
+(agent-log-agent--offer-session-names agent-log-auto-summarize-sessions)
+(add-variable-watcher 'agent-log-auto-summarize-sessions
+                      #'agent-log-agent--watch-auto-summarize)
+(defun agent-log-agent--name-sessions ()
+  "Have `agent' name its sessions, when it is recent enough to do that."
+  (when (fboundp 'agent-name-sessions)
+    (agent-name-sessions)))
+
+(add-hook 'agent-log-session-onelines-refreshed-hook
+          #'agent-log-agent--name-sessions)
 
 (cl-defmethod agent-log--current-buffer-session-file :around
   ((backend agent-log-backend))

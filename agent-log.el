@@ -1569,6 +1569,13 @@ Nil until `agent-log-refresh-session-onelines' first fills it.  Holds
 only the one-line summaries, not whole index entries, so consumers that
 want a label do not carry the entire index in memory.")
 
+(defvar agent-log--session-name-cache nil
+  "Hash table mapping a session id to the name its summary gave it.
+Filled together with `agent-log--session-oneline-cache'.")
+
+(defvar agent-log-session-onelines-refreshed-hook nil
+  "Hook run after `agent-log-refresh-session-onelines' rebuilt the cache.")
+
 (defvar agent-log--session-oneline-cache-state nil
   "File state the one-line summary cache was built from.
 A cons (SIZE . MTIME) of the index file, or nil when the cache has
@@ -1593,24 +1600,36 @@ sentinel, and so does a session the cache has not seen."
            (not (equal oneline agent-log--no-conversation-sentinel))
            oneline))))
 
+(defun agent-log-session-name (session-id)
+  "Return the short name the summary of SESSION-ID gave it, or nil.
+Like `agent-log-session-oneline', read only the in-memory cache."
+  (when agent-log--session-name-cache
+    (gethash session-id agent-log--session-name-cache)))
+
 (defun agent-log-refresh-session-onelines (&optional force)
-  "Rebuild the one-line summary cache from the rendered index.
+  "Rebuild the caches of one-line summaries and names from the index.
 Do nothing when the index file's size and modification time are
 unchanged since the last rebuild, unless FORCE is non-nil, and nothing
 when the index file does not exist.  Signal on a corrupt index, before
 the cache and its recorded file state change, so corruption cannot
 empty a good cache and then record itself as a successful rebuild.
+After a rebuild, run `agent-log-session-onelines-refreshed-hook'.
 Return non-nil when the cache was rebuilt."
   (when-let* ((state (agent-log--index-file-state)))
     (when (or force
               (not (equal state agent-log--session-oneline-cache-state)))
-      (let ((cache (make-hash-table :test #'equal)))
+      (let ((cache (make-hash-table :test #'equal))
+            (names (make-hash-table :test #'equal)))
         (maphash (lambda (session-id entry)
                    (when-let* ((oneline (plist-get entry :summary-oneline)))
-                     (puthash session-id oneline cache)))
+                     (puthash session-id oneline cache))
+                   (when-let* ((name (plist-get entry :summary-name)))
+                     (puthash session-id name names)))
                  (agent-log--read-index-strict))
         (setq agent-log--session-oneline-cache cache
+              agent-log--session-name-cache names
               agent-log--session-oneline-cache-state state)
+        (run-hooks 'agent-log-session-onelines-refreshed-hook)
         t))))
 
 ;;;###autoload
@@ -3296,11 +3315,16 @@ preceding separator."
 
 (defconst agent-log--summary-system-message
   "You are a concise summarizer. Given a conversation between a user and an AI \
-coding assistant, produce a JSON object with exactly two fields:
+coding assistant, produce a JSON object with exactly three fields:
 - \"oneline\": A single-line summary of around 80 characters capturing the main task \
 or topic. Use the imperative mode, as is standard in commit messages.
 - \"summary\": A paragraph of 3-5 sentences describing what was discussed, what \
 was accomplished, and key outcomes.
+- \"name\": A short name for the session: two to five lowercase ASCII words joined \
+by hyphens, such as \"parser-unicode-fix\" or \"website-redesign-phase-2\". Someone \
+who already knows the work must be able to tell from it which session this is, so \
+prefer the specific project, feature, phase or issue over generic words. Use an \
+empty string if the conversation does not yet show what the session is about.
 Respond with ONLY the JSON object, no markdown formatting, no code fences, \
 no other text."
   "System message for summary generation.")
@@ -3487,7 +3511,9 @@ can reflect resumed work appended to an older session."
 
 (defun agent-log--parse-summary-response (response)
   "Parse RESPONSE as a JSON summary object.
-Returns (SUMMARY . ONELINE) or nil."
+Return a plist of `:summary', `:oneline' and `:name', or nil when the
+summary or the one-line summary is missing.  `:name' is nil when the
+response gives no usable name."
   (condition-case nil
       (let* ((cleaned (string-trim response))
              ;; Remove markdown code fences (``` or ```json) if present
@@ -3501,8 +3527,26 @@ Returns (SUMMARY . ONELINE) or nil."
              (summary (plist-get parsed :summary))
              (oneline (plist-get parsed :oneline)))
         (when (and (stringp summary) (stringp oneline))
-          (cons summary oneline)))
+          (list :summary summary
+                :oneline oneline
+                :name (agent-log--clean-session-name
+                       (plist-get parsed :name)))))
     (error nil)))
+
+(defun agent-log--clean-session-name (name)
+  "Return NAME as a slug, or nil when it holds no ASCII letter or digit.
+NAME is what the model answered, so it may be of any type."
+  (when (and (stringp name) (string-match-p "[a-zA-Z0-9]" name))
+    (string-trim-right (agent-log--slugify name) "-+")))
+
+(defun agent-log--summary-index-props (parsed)
+  "Return the index properties that store PARSED.
+PARSED is a plist from `agent-log--parse-summary-response'.  A summary
+without a name leaves the name stored before in place."
+  (append (list :summary (plist-get parsed :summary)
+                :summary-oneline (plist-get parsed :oneline))
+          (when-let* ((name (plist-get parsed :name)))
+            (list :summary-name name))))
 
 (defun agent-log--sessions-needing-summary (sessions index)
   "Return sessions from SESSIONS needing a summary per INDEX.
@@ -3884,13 +3928,12 @@ FILE is the rendered Markdown source, and TEXT is the summarized input."
   (let ((parsed (agent-log--parse-summary-response response)))
     (when parsed
       (agent-log--index-update-props
-       sid (list :summary (car parsed)
-                 :summary-oneline (cdr parsed)
-                 :summary-conversation-hash
-                 (agent-log--conversation-text-hash text)
-                 :summary-source :rendered-markdown
-                 :summary-rendered-file file
-                 :summary-recovered-from-rendered t))
+       sid (append (agent-log--summary-index-props parsed)
+                   (list :summary-conversation-hash
+                         (agent-log--conversation-text-hash text)
+                         :summary-source :rendered-markdown
+                         :summary-rendered-file file
+                         :summary-recovered-from-rendered t)))
       (agent-log--update-rendered-summary-file sid)))
   (when (and agent-log--rendered-summary-active
              (= gen agent-log--rendered-summary-generation))
@@ -4248,8 +4291,14 @@ When the backend is named KEY-BACKEND and KEY is non-nil, give it KEY."
     ('gptel-bedrock (require 'gptel-bedrock nil t))
     ('gptel--gh (require 'gptel-gh nil t))))
 
+(defvar agent-log-summary-worker-finished-hook nil
+  "Hook run in the main Emacs when a background summary worker ends.
+A worker that failed may have written some summaries before it did, so
+the hook runs whatever the worker's exit status.")
+
 (defun agent-log--summary-worker-sentinel (session-id proc event)
-  "Log completion of summary worker PROC for SESSION-ID with EVENT."
+  "Log completion of summary worker PROC for SESSION-ID with EVENT.
+Then run `agent-log-summary-worker-finished-hook'."
   (when (memq (process-status proc) '(exit signal))
     (let* ((worker (gethash session-id agent-log--summary-workers))
            (state-file (cdr worker))
@@ -4260,7 +4309,8 @@ When the backend is named KEY-BACKEND and KEY is non-nil, give it KEY."
         (delete-file state-file))
       (unless (zerop status)
         (message "agent-log: background summary failed (exit %d, %s)"
-                 status (string-trim event))))))
+                 status (string-trim event)))
+      (run-hooks 'agent-log-summary-worker-finished-hook))))
 
 (defun agent-log--batch-summarize-session (session-id)
   "Summarize SESSION-ID and wait for completion in batch Emacs."
@@ -4840,16 +4890,15 @@ REMAINING, DONE, TOTAL, and GEN are chain-continuation state passed to
                  (previous-oneline
                   (plist-get previous-entry :summary-oneline)))
             (agent-log--index-update-props
-             sid (list :summary (car parsed)
-                       :summary-oneline (cdr parsed)
-                       :summary-conversation-hash conversation-hash
-                       :summary-jsonl-size (car jsonl-state)
-                       :summary-jsonl-mtime (cdr jsonl-state)))
+             sid (append (agent-log--summary-index-props parsed)
+                         (list :summary-conversation-hash conversation-hash
+                               :summary-jsonl-size (car jsonl-state)
+                               :summary-jsonl-mtime (cdr jsonl-state))))
             (agent-log--update-rendered-summary-file sid)
             (when agent-log-auto-rename-sessions
               (when (require 'agent-log-claude nil t)
                 (agent-log-claude--maybe-rename-session
-                 sid (cdr parsed) previous-oneline))))
+                 sid (plist-get parsed :oneline) previous-oneline))))
         (cl-incf agent-log--summarize-failures)
         (message "Failed to parse summary for %s" sid)))
     (run-with-timer

@@ -882,10 +882,15 @@ the index.  Summary requests through ‘gptel’ disable ‘gptel-use-tools’
 so that globally configured tools (e.g.  MCP servers) are not included
 in the request.
 
-   Each summary consists of two parts: a one-line summary (up to 80
-characters) used in the session browser display, and a paragraph summary
-(3-5 sentences) shown at the top of rendered buffers.  The LLM is
-instructed to return a JSON object with ‘oneline’ and ‘summary’ fields.
+   Each summary consists of three parts: a one-line summary (up to 80
+characters) used in the session browser display, a paragraph summary
+(3-5 sentences) shown at the top of rendered buffers, and a short name
+of two to five words joined by hyphens, such as ‘parser-unicode-fix’, by
+which ‘agent’ can name the live session (*note Agent integration: Agent
+integration.).  The LLM is instructed to return a JSON object with
+‘oneline’, ‘summary’ and ‘name’ fields, the last one empty while the
+conversation does not show what the session is about.  A summary stored
+before names existed has none until the session is summarized again.
 
    Progress is displayed in the echo area, showing which pending summary
 update is running, how many sessions were discovered in the archive,
@@ -1240,6 +1245,20 @@ standalone behavior exactly.
      live (see below), a live session's annotation describes its
      conversation as of the last time it was summarized, which can be
      hours behind.
+   • A live session is named after what it is about.  While
+     ‘agent-log-auto-summarize-sessions’ is non-nil, the bridge keeps a
+     function on ‘agent-session-name-functions’ that returns the name
+     generated with the session's summary (‘agent-log-session-name’),
+     and it calls ‘agent-name-sessions’ whenever the cache described
+     below is rebuilt.  Which sessions are renamed, and whether any is,
+     is up to ‘agent’ and its option ‘agent-name-sessions-from-summary’,
+     on by default: ‘agent’ then starts sessions without asking for a
+     name, which is why the bridge offers names only while summaries
+     arrive by themselves.  A session gets its name shortly after the
+     first turn that shows what it is about.  This is separate from
+     ‘agent-log-auto-rename-sessions’ (*note Session rename: Session
+     rename.), which sets the title Claude Code shows in its ‘/resume’
+     picker.
    • Resuming a session that is already live switches to its existing
      buffer, with a message naming its state, instead of starting a
      duplicate process on the same conversation.  The buffer goes to the
@@ -1258,23 +1277,27 @@ standalone behavior exactly.
 
    The cache behind the switcher annotations is filled by
 ‘agent-log-refresh-session-onelines’, which rereads the rendered index
-and keeps only the one-line summaries, so a consumer that wants a label
-does not hold the whole index in memory.  The rebuild is skipped when
-the index file's size and modification time are unchanged since the last
-one.  The bridge runs the rebuild from a repeating idle timer whose
-delay is the user option ‘agent-log-oneline-refresh-idle-delay’, in
-seconds, defaulting to ‘5’.  A repeating idle timer runs at most once
-per idle period, so the rebuild happens on each pause that lasts at
-least that long, not once every five seconds of a long pause.  A firing
-whose index is unchanged costs a single file-attribute check; a firing
-after a change rereads and reparses the whole index, which takes roughly
-90 ms on a 6 MB archive.  Lower the delay to have a newly written
-summary reach the switcher after a shorter pause; raise it so that only
-longer pauses pay for the reparse.  Setting the option to ‘nil’, or to a
-number that is not positive, cancels the timer altogether, and the
-switcher then shows whatever the cache last held.  The option
-reschedules the timer when it is set, so a change made through Customize
-or ‘setopt’ takes effect at once.
+and keeps only the one-line summaries and names, so a consumer that
+wants a label does not hold the whole index in memory.  The rebuild is
+skipped when the index file's size and modification time are unchanged
+since the last one.  The bridge runs the rebuild from a repeating idle
+timer whose delay is the user option
+‘agent-log-oneline-refresh-idle-delay’, in seconds, defaulting to ‘5’.
+A repeating idle timer runs at most once per idle period, so the rebuild
+happens on each pause that lasts at least that long, not once every five
+seconds of a long pause.  A background summary that finishes later in
+such a pause, which ‘agent-log-summary-worker-finished-hook’ reports, is
+therefore read at once.  ‘agent-log-session-onelines-refreshed-hook’
+runs after each rebuild.  A firing whose index is unchanged costs a
+single file-attribute check; a firing after a change rereads and
+reparses the whole index, which takes roughly 90 ms on a 6 MB archive.
+Lower the delay to have a newly written summary reach the switcher after
+a shorter pause; raise it so that only longer pauses pay for the
+reparse.  Setting the option to ‘nil’, or to a number that is not
+positive, cancels the timer altogether, and the switcher then shows
+whatever the cache last held.  The option reschedules the timer when it
+is set, so a change made through Customize or ‘setopt’ takes effect at
+once.
 
    A corrupt rendered index makes the rebuild signal rather than replace
 good summaries with an empty cache, so the switcher keeps showing the
@@ -1994,7 +2017,7 @@ File: agent-log.info,  Node: Function index,  Next: Variable index,  Up: Indices
 * agent-log-redact-rebuild-all:          Commands (1).         (line  6)
 * agent-log-redact-scrub-jsonl:          Commands (1).         (line 21)
 * agent-log-refresh:                     Sync and rendering.   (line  6)
-* agent-log-refresh-session-onelines:    Agent integration.    (line 77)
+* agent-log-refresh-session-onelines:    Agent integration.    (line 91)
 * agent-log-rename-sessions:             Session rename.       (line  6)
 * agent-log-repair-rendered-index:       Automatic sync and summarization on session end.
                                                                (line 55)
@@ -2003,7 +2026,8 @@ File: agent-log.info,  Node: Function index,  Next: Variable index,  Up: Indices
 * agent-log-search-follow-link:          AI search.            (line  6)
 * agent-log-search-mode:                 agent-log-search-mode.
                                                                (line  6)
-* agent-log-session-oneline:             Agent integration.    (line 77)
+* agent-log-session-name:                Agent integration.    (line 91)
+* agent-log-session-oneline:             Agent integration.    (line 91)
 * agent-log-stop-summarize-sessions:     Summary generation.   (line  6)
 * agent-log-summarize-sessions:          Summary generation.   (line  6)
 * agent-log-sync-sessions:               Sync and rendering.   (line  6)
@@ -2041,7 +2065,7 @@ File: agent-log.info,  Node: Variable index,  Prev: Function index,  Up: Indices
 * agent-log-live-update:                 Live updates.         (line  6)
 * agent-log-max-tool-input-length:       Tool output limits.   (line  6)
 * agent-log-max-tool-result-length:      Tool output limits.   (line  6)
-* agent-log-oneline-refresh-idle-delay:  Agent integration.    (line 77)
+* agent-log-oneline-refresh-idle-delay:  Agent integration.    (line 91)
 * agent-log-project-column-max-width:    Session browser options.
                                                                (line  6)
 * agent-log-redact-active-session-seconds: User options (1).   (line 39)
@@ -2059,6 +2083,8 @@ File: agent-log.info,  Node: Variable index,  Prev: Function index,  Up: Indices
 * agent-log-search-model:                AI search options.    (line  6)
 * agent-log-search-scope-backend:        AI search options.    (line  6)
 * agent-log-search-scope-model:          AI search options.    (line  6)
+* agent-log-session-onelines-refreshed-hook: Agent integration.
+                                                               (line 91)
 * agent-log-session-sort-key:            Session browser options.
                                                                (line  6)
 * agent-log-show-thinking:               Display of thinking and tool sections.
@@ -2083,6 +2109,7 @@ File: agent-log.info,  Node: Variable index,  Prev: Function index,  Up: Indices
                                                                (line  6)
 * agent-log-summary-model:               Summary generation (1).
                                                                (line  6)
+* agent-log-summary-worker-finished-hook: Agent integration.   (line 91)
 * agent-log-timestamp-format:            Timestamps.           (line  6)
 
 
@@ -2110,36 +2137,36 @@ Node: Navigation37569
 Node: Section visibility38137
 Node: Copying39009
 Node: Summary generation39487
-Node: Automatic sync and summarization on session end43130
-Node: Session rename49429
-Node: AI search51525
-Node: Session resumption55009
-Node: Agent integration57551
-Node: Secret redaction64483
-Node: Coverage65650
-Node: Integration66932
-Node: Commands (1)68807
-Node: User options (1)72599
-Node: agent-log-mode76935
-Node: agent-log-search-mode79002
-Node: Transient menu79864
-Node: How it works81476
-Node: Backend architecture81743
-Node: Data sources83771
-Node: Claude Code84045
-Node: Codex86943
-Node: Rendered directory structure89892
-Node: Rendering pipeline92318
-Node: Live update mechanism94429
-Node: Troubleshooting95141
-Node: No sessions found95370
-Node: Rendered files not updating95882
-Node: Live updates not working96395
-Node: Development96849
-Node: License97146
-Node: Indices97274
-Node: Function index97411
-Node: Variable index99902
+Node: Automatic sync and summarization on session end43495
+Node: Session rename49794
+Node: AI search51890
+Node: Session resumption55374
+Node: Agent integration57916
+Node: Secret redaction66030
+Node: Coverage67197
+Node: Integration68479
+Node: Commands (1)70354
+Node: User options (1)74146
+Node: agent-log-mode78482
+Node: agent-log-search-mode80549
+Node: Transient menu81411
+Node: How it works83023
+Node: Backend architecture83290
+Node: Data sources85318
+Node: Claude Code85592
+Node: Codex88490
+Node: Rendered directory structure91439
+Node: Rendering pipeline93865
+Node: Live update mechanism95976
+Node: Troubleshooting96688
+Node: No sessions found96917
+Node: Rendered files not updating97429
+Node: Live updates not working97942
+Node: Development98396
+Node: License98693
+Node: Indices98821
+Node: Function index98958
+Node: Variable index101522
 
 End Tag Table
 

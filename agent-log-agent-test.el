@@ -87,6 +87,68 @@ and this test would then pass against whatever that stale file said."
     (should (memq #'agent-log-agent--session-annotation
                   agent-session-annotation-functions))))
 
+;;;;; Session names
+
+(ert-deftest agent-log-agent-test-name/new-summary-reaches-agent ()
+  "A rebuilt cache has `agent' name its sessions, with the stored names."
+  (let* ((dir (make-temp-file "agent-log-name" t))
+         (agent-log-rendered-directory dir)
+         (agent-log--session-oneline-cache nil)
+         (agent-log--session-name-cache nil)
+         (agent-log--session-oneline-cache-state nil)
+         (agent-session-name-functions agent-session-name-functions)
+         (index (make-hash-table :test #'equal))
+         offered)
+    (unwind-protect
+        (progn
+          (puthash "s1" '(:summary-oneline "Fix it" :summary-name "parser-fix")
+                   index)
+          (agent-log--write-index index)
+          (agent-log-agent--offer-session-names t)
+          (agent-log-agent-test--with-session
+              (agent-session-create :backend 'claude-code :id "s1")
+            (cl-letf (((symbol-function 'agent-name-sessions)
+                       (lambda ()
+                         (push (run-hook-with-args-until-success
+                                'agent-session-name-functions (current-buffer))
+                               offered))))
+              (agent-log-refresh-session-onelines)))
+          (should (equal offered '("parser-fix"))))
+      (delete-directory dir t))))
+
+(ert-deftest agent-log-agent-test-name/offered-only-with-auto-summaries ()
+  "Names are offered to `agent' only while summaries are automatic.
+With the offer standing `agent' no longer asks for a session's name, so
+an offer nothing would ever fulfill leaves sessions without one."
+  (let ((agent-session-name-functions nil)
+        (saved (default-value 'agent-log-auto-summarize-sessions)))
+    (unwind-protect
+        (progn
+          (set-default 'agent-log-auto-summarize-sessions t)
+          (should (memq #'agent-log-agent--session-name
+                        agent-session-name-functions))
+          (let ((agent-log-auto-summarize-sessions nil))
+            (should (memq #'agent-log-agent--session-name
+                          agent-session-name-functions)))
+          (set-default 'agent-log-auto-summarize-sessions nil)
+          (should-not agent-session-name-functions))
+      (set-default 'agent-log-auto-summarize-sessions saved))))
+
+(ert-deftest agent-log-agent-test-name/finished-worker-refreshes-when-idle ()
+  "A finished summary worker refreshes only past the idle timer's delay."
+  (should (memq #'agent-log-agent--refresh-onelines-if-idle
+                agent-log-summary-worker-finished-hook))
+  (pcase-dolist (`(,idle ,delay ,expected)
+                 '((nil 5 0) (2 5 0) (60 5 1) (60 nil 0)))
+    (let ((agent-log-oneline-refresh-idle-delay delay)
+          (refreshes 0))
+      (cl-letf (((symbol-function 'current-idle-time)
+                 (lambda () (and idle (seconds-to-time idle))))
+                ((symbol-function 'agent-log-refresh-session-onelines)
+                 (lambda (&rest _) (cl-incf refreshes))))
+        (agent-log-agent--refresh-onelines-if-idle))
+      (should (= refreshes expected)))))
+
 (ert-deftest agent-log-agent-test-switch-to-live/shows-buffer-in-place ()
   "A live session takes the selected window, or the window showing it.
 Popping it to another window split the frame, while resuming a session

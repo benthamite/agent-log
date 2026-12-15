@@ -1292,6 +1292,27 @@ would announce the emptiness instead of staying quiet about it."
           (should (agent-log-refresh-session-onelines t))
           (should (= reads 2)))))))
 
+(ert-deftest agent-log-test-refresh-onelines/fills-names-and-runs-hook ()
+  "A rebuild caches each summary's name and then runs the hook, once."
+  (agent-log-test--with-temp-dir
+    (let* ((agent-log-rendered-directory agent-log-test--dir)
+           (agent-log--session-oneline-cache nil)
+           (agent-log--session-name-cache nil)
+           (agent-log--session-oneline-cache-state nil)
+           seen
+           (agent-log-session-onelines-refreshed-hook
+            (list (lambda () (push (agent-log-session-name "s1") seen))))
+           (index (make-hash-table :test #'equal)))
+      (should-not (agent-log-session-name "s1"))
+      (puthash "s1" '(:summary-oneline "Fix it" :summary-name "parser-fix")
+               index)
+      (puthash "s2" '(:summary-oneline "Fix it" :summary-name nil) index)
+      (agent-log--write-index index)
+      (agent-log-refresh-session-onelines)
+      (agent-log-refresh-session-onelines)
+      (should (equal seen '("parser-fix")))
+      (should-not (agent-log-session-name "s2")))))
+
 (ert-deftest agent-log-test-refresh-onelines/rebuilds-on-change ()
   "Reread the index once its file state changes."
   (agent-log-test--with-temp-dir
@@ -1570,13 +1591,14 @@ refresh from noticing until the file changed again."
       (puthash "s1" (list :file rendered) index)
       (agent-log--write-index index)
       (agent-log--summarize-rendered-handle-success
-       "{\"oneline\":\"Greeting\",\"summary\":\"The user greeted the assistant.\"}"
+       "{\"oneline\":\"Greeting\",\"summary\":\"The user greeted the assistant.\",\"name\":\"greeting\"}"
        "s1" rendered text nil 0 1 1)
       (let* ((entry (gethash "s1" (agent-log--read-index)))
              (content (with-temp-buffer
                         (insert-file-contents rendered)
                         (buffer-string))))
         (should (equal (plist-get entry :summary-oneline) "Greeting"))
+        (should (equal (plist-get entry :summary-name) "greeting"))
         (should (equal (plist-get entry :summary-source) :rendered-markdown))
         (should (equal (plist-get entry :summary-rendered-file) rendered))
         (should (plist-get entry :summary-recovered-from-rendered))
@@ -2217,15 +2239,31 @@ refresh from noticing until the file changed again."
   (let ((result (agent-log--parse-summary-response
                  "{\"summary\":\"A detailed summary.\",\"oneline\":\"Short\"}")))
     (should result)
-    (should (equal (car result) "A detailed summary."))
-    (should (equal (cdr result) "Short"))))
+    (should (equal (plist-get result :summary) "A detailed summary."))
+    (should (equal (plist-get result :oneline) "Short"))
+    (should-not (plist-get result :name))))
+
+(ert-deftest agent-log-test-parse-summary-response/name ()
+  "The name is slugified, and one that says nothing is dropped."
+  (pcase-dolist (`(,json ,name)
+                 '(("\"parser-unicode-fix\"" "parser-unicode-fix")
+                   ("\"Parser: Unicode fix\"" "parser-unicode-fix")
+                   ("\"\"" nil)
+                   ("\" - \"" nil)
+                   ("null" nil)
+                   ("3" nil)))
+    (let ((result (agent-log--parse-summary-response
+                   (format "{\"summary\":\"s\",\"oneline\":\"o\",\"name\":%s}"
+                           json))))
+      (should (equal (plist-get result :oneline) "o"))
+      (should (equal (plist-get result :name) name)))))
 
 (ert-deftest agent-log-test-parse-summary-response/with-code-fences ()
   "Parses JSON with markdown code fences."
   (let ((result (agent-log--parse-summary-response
                  "```json\n{\"summary\":\"test\",\"oneline\":\"short\"}\n```")))
     (should result)
-    (should (equal (car result) "test"))))
+    (should (equal (plist-get result :summary) "test"))))
 
 (ert-deftest agent-log-test-parse-summary-response/invalid-json ()
   "Returns nil for invalid JSON."
@@ -2246,7 +2284,7 @@ refresh from noticing until the file changed again."
   (let ((result (agent-log--parse-summary-response
                  "  \n{\"summary\":\"test\",\"oneline\":\"short\"}\n  ")))
     (should result)
-    (should (equal (car result) "test"))))
+    (should (equal (plist-get result :summary) "test"))))
 
 ;;;;; Message text extraction
 
@@ -3513,7 +3551,8 @@ Summary runs save none, but a print-mode transcript records the
     (should (equal (car outcome) json))
     (should-not (cdr outcome))
     (should (equal (agent-log--parse-summary-response (car outcome))
-                   '("It was fixed." . "Fix the parser")))))
+                   '(:summary "It was fixed." :oneline "Fix the parser"
+                     :name nil)))))
 
 (ert-deftest agent-log-test-summary-cli-response/failures ()
   "Non-zero exits, timeouts, empty output and failed starts are failures."
