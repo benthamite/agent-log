@@ -445,10 +445,10 @@ project, then for a session within that project."
 The project column grows to fit the longest project name on display
 whenever the frame has room for that without truncating any session
 summary.  Sessions still showing their first prompt, because no
-summary exists yet, do not limit the column.  When it does not, the column is narrowed to the room
-left, but never below this many columns, and longer names are
-abbreviated with an ellipsis.  Set to nil to always size the column
-to the longest project name on display."
+summary exists yet, do not limit the column.  When it does not, the
+column is narrowed to the room left, but never below this many columns,
+and longer names are abbreviated with an ellipsis.  Set to nil to always
+size the column to the longest project name on display."
   :type '(choice (const :tag "No maximum" nil)
                  (integer :tag "Columns")))
 
@@ -3891,7 +3891,7 @@ FILE is the rendered Markdown source, and TEXT is its conversation text.
 REMAINING, DONE, TOTAL, and GEN are chain-continuation state for
 `agent-log--summarize-rendered-next'."
   (let ((prompt (agent-log--build-summary-prompt text))
-        (request-id (cl-gensym "rendered-summary-")))
+        (request-id (gensym "rendered-summary-")))
     (message "Recovering rendered-only summary %d/%d with %s: %s"
              (1+ done) total (agent-log--summary-method-label)
              (agent-log--truncate-string file 70))
@@ -4489,7 +4489,7 @@ conversation.  JSONL-STATE is the source file state summarized.
 REMAINING, DONE, TOTAL, and GEN are chain-continuation state for
 `agent-log--summarize-next'."
   (let ((prompt (agent-log--build-summary-prompt text))
-        (request-id (cl-gensym "summarize-"))
+        (request-id (gensym "summarize-"))
         (display (agent-log--summarize-display-name meta text sid)))
     (message
      "Summarizing pending update %d/%d (archive: %d sessions) with %s: %s..."
