@@ -5,7 +5,7 @@
 ;; Author: Pablo Stafforini
 ;; URL: https://github.com/benthamite/agent-log
 ;; Version: 0.3.0
-;; Package-Requires: ((agent-log "0.3.0"))
+;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools
 
 ;; This file is NOT part of GNU Emacs.
