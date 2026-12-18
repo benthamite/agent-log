@@ -142,79 +142,6 @@ SUMMARY defaults to ONELINE."
 
 ;;;;; Entry classification
 
-(ert-deftest agent-log-test-conversation-entry-p/user ()
-  "Recognizes user entries."
-  (let ((entry (list :type "user" :message (list :content "hello"))))
-    (should (agent-log--conversation-entry-p agent-log-test--claude-backend entry))))
-
-(ert-deftest agent-log-test-conversation-entry-p/assistant ()
-  "Recognizes assistant entries."
-  (let ((entry (list :type "assistant" :message (list :content "hi"))))
-    (should (agent-log--conversation-entry-p agent-log-test--claude-backend entry))))
-
-(ert-deftest agent-log-test-conversation-entry-p/progress-excluded ()
-  "Excludes progress entries."
-  (let ((entry (list :type "progress")))
-    (should-not (agent-log--conversation-entry-p agent-log-test--claude-backend entry))))
-
-(ert-deftest agent-log-test-conversation-entry-p/system-entry-excluded ()
-  "Excludes system-generated user entries."
-  (let ((entry (list :type "user"
-                     :message (list :content "<command-name>/commit</command-name>"))))
-    (should-not (agent-log--conversation-entry-p agent-log-test--claude-backend entry))))
-
-(ert-deftest agent-log-test-system-entry-p/command-name ()
-  "Detects <command-name> system tag."
-  (let ((entry (list :message (list :content "<command-name>/commit</command-name>"))))
-    (should (agent-log--system-entry-p agent-log-test--claude-backend entry))))
-
-(ert-deftest agent-log-test-system-entry-p/task-notification ()
-  "Detects <task-notification> system tag."
-  (let ((entry (list :message (list :content "<task-notification>done</task-notification>"))))
-    (should (agent-log--system-entry-p agent-log-test--claude-backend entry))))
-
-(ert-deftest agent-log-test-system-entry-p/teammate-message ()
-  "Detects <teammate-message> system tag."
-  (let ((entry (list :message (list :content "<teammate-message from=\"agent\">hi</teammate-message>"))))
-    (should (agent-log--system-entry-p agent-log-test--claude-backend entry))))
-
-(ert-deftest agent-log-test-system-entry-p/local-command-stdout ()
-  "Detects <local-command-stdout> system tag."
-  (let ((entry (list :message (list :content "<local-command-stdout>output</local-command-stdout>"))))
-    (should (agent-log--system-entry-p agent-log-test--claude-backend entry))))
-
-(ert-deftest agent-log-test-system-entry-p/normal-user-message ()
-  "Does not flag normal user messages as system."
-  (let ((entry (list :message (list :content "Fix the bug in main.py"))))
-    (should-not (agent-log--system-entry-p agent-log-test--claude-backend entry))))
-
-(ert-deftest agent-log-test-system-entry-p/non-string-content ()
-  "Does not flag entries with non-string content as system."
-  (let ((entry (list :message (list :content '((:type "text" :text "hello"))))))
-    (should-not (agent-log--system-entry-p agent-log-test--claude-backend entry))))
-
-(ert-deftest agent-log-test-system-entry-p/leading-whitespace ()
-  "Detects system tags with leading whitespace."
-  (let ((entry (list :message (list :content "  <command-name>/foo</command-name>"))))
-    (should (agent-log--system-entry-p agent-log-test--claude-backend entry))))
-
-(ert-deftest agent-log-test-system-entry-p/tag-with-space-after ()
-  "Detects system tags that have a space after the tag name (e.g. attributes)."
-  (let ((entry (list :message (list :content "<command-message type=\"info\">hello</command-message>"))))
-    (should (agent-log--system-entry-p agent-log-test--claude-backend entry))))
-
-(ert-deftest agent-log-test-filter-conversation/mixed-entries ()
-  "Filters to only user and assistant entries, excluding system entries."
-  (let* ((entries (list (list :type "progress" :cwd "/tmp")
-                        (list :type "user" :message (list :content "hello"))
-                        (list :type "user" :message (list :content "<command-name>/foo</command-name>"))
-                        (list :type "assistant" :message (list :content "hi"))
-                        (list :type "result")))
-         (filtered (agent-log--filter-conversation agent-log-test--claude-backend entries)))
-    (should (= (length filtered) 2))
-    (should (equal (plist-get (car filtered) :type) "user"))
-    (should (equal (plist-get (cadr filtered) :type) "assistant"))))
-
 ;;;;; Entry helpers
 
 (ert-deftest agent-log-test-find-first-message/user-first ()
@@ -1745,69 +1672,6 @@ refresh from noticing until the file changed again."
 
 ;;;;; Rendering
 
-(ert-deftest agent-log-test-render-entry/user-string-content ()
-  "Renders user entry with string content."
-  (let ((entry (list :type "user"
-                     :timestamp "2023-11-14T12:00:00Z"
-                     :message (list :role "user" :content "Hello"))))
-    (let ((result (agent-log--render-entry entry)))
-      (should (string-match-p "## User" result))
-      (should (string-match-p "Hello" result)))))
-
-(ert-deftest agent-log-test-render-entry/assistant ()
-  "Renders assistant entry."
-  (let ((entry (list :type "assistant"
-                     :timestamp "2023-11-14T12:00:00Z"
-                     :message (list :role "assistant"
-                                    :content (list (list :type "text"
-                                                         :text "Response"))))))
-    (let ((result (agent-log--render-entry entry)))
-      (should (string-match-p "## Assistant" result))
-      (should (string-match-p "Response" result)))))
-
-(ert-deftest agent-log-test-render-entry/no-message ()
-  "Returns empty string for entry without message."
-  (let ((entry (list :type "user")))
-    (should (equal (agent-log--render-entry entry) ""))))
-
-(ert-deftest agent-log-test-render-entry/unknown-role ()
-  "Returns empty string for unknown role."
-  (let ((entry (list :type "system"
-                     :message (list :role "system" :content "foo"))))
-    (should (equal (agent-log--render-entry entry) ""))))
-
-(ert-deftest agent-log-test-render-entry/scrubs-nul-chars ()
-  "Replaces NUL characters in rendered output with a visible symbol."
-  (let ((entry (list :type "user"
-                     :timestamp "2023-11-14T12:00:00Z"
-                     :message (list :role "user"
-                                    :content "transforming \0virtual:entry"))))
-    (let ((result (agent-log--render-entry entry)))
-      (should-not (string-search "\0" result))
-      (should (string-search "␀virtual:entry" result)))))
-
-(ert-deftest agent-log-test-render-user-turn/string ()
-  "Renders string user content."
-  (let ((result (agent-log--render-user-turn "Hello" "2023-11-14")))
-    (should (string-match-p "## User — 2023-11-14" result))
-    (should (string-match-p "Hello" result))
-    (should (string-match-p "^---" result))))
-
-(ert-deftest agent-log-test-render-user-turn/list-with-text ()
-  "Renders list content with text."
-  (let ((content (list (list :type "text" :text "My question"))))
-    (let ((result (agent-log--render-user-turn content "ts")))
-      (should (string-match-p "## User" result))
-      (should (string-match-p "My question" result)))))
-
-(ert-deftest agent-log-test-render-user-turn/only-tool-results ()
-  "Renders tool results without User heading."
-  (let ((content (list (list :type "tool_result"
-                             :content "result text"))))
-    (let ((result (agent-log--render-user-turn content "ts")))
-      (should-not (string-match-p "## User" result))
-      (should (string-match-p "Tool result" result)))))
-
 (ert-deftest agent-log-test-render-user-turn/empty-content ()
   "Returns empty string for empty list content."
   (should (equal (agent-log--render-user-turn (list) "ts") "")))
@@ -1817,114 +1681,10 @@ refresh from noticing until the file changed again."
   (let ((content (list (list :type "text" :text "   "))))
     (should (equal (agent-log--render-user-turn content "ts") ""))))
 
-(ert-deftest agent-log-test-render-assistant-turn/text ()
-  "Renders assistant text content."
-  (let ((content (list (list :type "text" :text "Here's the fix."))))
-    (let ((result (agent-log--render-assistant-turn content "ts")))
-      (should (string-match-p "## Assistant — ts" result))
-      (should (string-match-p "Here's the fix." result)))))
-
 (ert-deftest agent-log-test-render-assistant-turn/empty-body ()
   "Returns empty string for assistant turn with no visible content."
   (let ((content (list)))
     (should (equal (agent-log--render-assistant-turn content "ts") ""))))
-
-(ert-deftest agent-log-test-render-assistant-body/mixed-content ()
-  "Renders mixed thinking, text, and tool_use items."
-  (let ((content (list (list :type "thinking" :thinking "Let me think...")
-                       (list :type "text" :text "Here's my answer.")
-                       (list :type "tool_use" :name "Bash"
-                             :input (list :command "ls")))))
-    (let ((result (agent-log--render-assistant-body content)))
-      (should (string-match-p "#### Thinking" result))
-      (should (string-match-p "Here's my answer." result))
-      (should (string-match-p "#### Tool: Bash" result)))))
-
-(ert-deftest agent-log-test-render-assistant-body/skips-empty-text ()
-  "Skips empty text items."
-  (let ((content (list (list :type "text" :text "")
-                       (list :type "text" :text "  ")
-                       (list :type "text" :text "Actual content"))))
-    (let ((result (agent-log--render-assistant-body content)))
-      (should (string-match-p "Actual content" result))
-      ;; Should only have one text block, not three
-      (should (= (length (split-string result "Actual content")) 2)))))
-
-(ert-deftest agent-log-test-render-thinking ()
-  "Renders thinking block with heading."
-  (let ((item (list :type "thinking" :thinking "Analyzing the code...")))
-    (let ((result (agent-log--render-thinking item)))
-      (should (string-match-p "^#### Thinking" result))
-      (should (string-match-p "Analyzing the code..." result)))))
-
-(ert-deftest agent-log-test-render-thinking/truncation ()
-  "Truncates long thinking blocks."
-  (let* ((agent-log-max-tool-result-length 20)
-         (item (list :type "thinking"
-                     :thinking "This is a very long thinking block that should be truncated"))
-         (result (agent-log--render-thinking item)))
-    (should (string-match-p "…" result))))
-
-(ert-deftest agent-log-test-render-thinking/collapses-newlines ()
-  "Collapses multiple consecutive newlines."
-  (let ((item (list :type "thinking" :thinking "line1\n\n\n\nline2")))
-    (let ((result (agent-log--render-thinking item)))
-      (should-not (string-match-p "\n\n\n" result)))))
-
-(ert-deftest agent-log-test-render-thinking/empty-text ()
-  "Returns empty string when thinking text is empty or missing."
-  (should (string-empty-p (agent-log--render-thinking (list :type "thinking" :thinking ""))))
-  (should (string-empty-p (agent-log--render-thinking (list :type "thinking"))))
-  (should (string-empty-p (agent-log--render-thinking (list :type "thinking" :thinking "  ")))))
-
-(ert-deftest agent-log-test-render-tool-use ()
-  "Renders tool_use item with summary."
-  (let ((item (list :type "tool_use" :name "Read"
-                    :input (list :file_path "/tmp/test.el"))))
-    (let ((result (agent-log--render-tool-use item)))
-      (should (string-match-p "^#### Tool: Read" result))
-      (should (string-match-p "/tmp/test.el" result)))))
-
-(ert-deftest agent-log-test-render-tool-result ()
-  "Renders tool_result as blockquote."
-  (let ((item (list :type "tool_result" :content "File contents here")))
-    (let ((result (agent-log--render-tool-result item)))
-      (should (string-match-p "^#### Tool result" result))
-      (should (string-match-p "> File contents here" result)))))
-
-(ert-deftest agent-log-test-render-tool-result/multiline ()
-  "Renders multiline tool result with blockquote continuation."
-  (let ((item (list :type "tool_result" :content "line1\nline2\nline3")))
-    (let ((result (agent-log--render-tool-result item)))
-      (should (string-match-p "> line1" result))
-      (should (string-match-p "> line2" result))
-      (should (string-match-p "> line3" result)))))
-
-(ert-deftest agent-log-test-collect-user-text/filters-text ()
-  "Collects only text items from content."
-  (let ((content (list (list :type "text" :text "question")
-                       (list :type "tool_result" :content "result")
-                       (list :type "text" :text "followup"))))
-    (let ((result (agent-log--collect-user-text content)))
-      (should (= (length result) 2))
-      (should (string-match-p "question" (car result)))
-      (should (string-match-p "followup" (cadr result))))))
-
-(ert-deftest agent-log-test-collect-user-text/empty-text-excluded ()
-  "Excludes empty and whitespace-only text items."
-  (let ((content (list (list :type "text" :text "")
-                       (list :type "text" :text "  \n  ")
-                       (list :type "text" :text "real text"))))
-    (let ((result (agent-log--collect-user-text content)))
-      (should (= (length result) 1))
-      (should (string-match-p "real text" (car result))))))
-
-(ert-deftest agent-log-test-collect-tool-results ()
-  "Collects only tool_result items."
-  (let ((content (list (list :type "text" :text "text")
-                       (list :type "tool_result" :content "result 1")
-                       (list :type "tool_result" :content "result 2"))))
-    (should (= (length (agent-log--collect-tool-results content)) 2))))
 
 ;;;;; Front matter
 
@@ -2276,89 +2036,7 @@ refresh from noticing until the file changed again."
 
 ;;;;; Message text extraction
 
-(ert-deftest agent-log-test-extract-message-text/string ()
-  "Extracts text from string content."
-  (should (equal (agent-log--extract-message-text agent-log-test--claude-backend "hello") "hello")))
-
-(ert-deftest agent-log-test-extract-message-text/list ()
-  "Extracts text from list content, ignoring non-text items."
-  (let ((content (list (list :type "thinking" :thinking "...")
-                       (list :type "text" :text "answer")
-                       (list :type "tool_use" :name "Bash"))))
-    (should (equal (agent-log--extract-message-text agent-log-test--claude-backend content) "answer"))))
-
-(ert-deftest agent-log-test-extract-message-text/multiple-texts ()
-  "Joins multiple text items."
-  (let ((content (list (list :type "text" :text "part 1")
-                       (list :type "text" :text "part 2"))))
-    (should (equal (agent-log--extract-message-text agent-log-test--claude-backend content) "part 1\npart 2"))))
-
-(ert-deftest agent-log-test-extract-message-text/empty ()
-  "Returns empty string for nil or non-list/string."
-  (should (equal (agent-log--extract-message-text agent-log-test--claude-backend nil) ""))
-  (should (equal (agent-log--extract-message-text agent-log-test--claude-backend 42) "")))
-
-(ert-deftest agent-log-test-extract-message-text/skips-empty-text ()
-  "Skips empty and whitespace-only text items."
-  (let ((content (list (list :type "text" :text "")
-                       (list :type "text" :text "   ")
-                       (list :type "text" :text "real"))))
-    (should (equal (agent-log--extract-message-text agent-log-test--claude-backend content) "real"))))
-
 ;;;;; Conversation text extraction
-
-(ert-deftest agent-log-test-extract-conversation-text/basic ()
-  "Extracts conversation text from entries."
-  (let ((entries (list (list :type "user"
-                             :message (list :role "user" :content "question"))
-                       (list :type "assistant"
-                             :message (list :role "assistant"
-                                            :content (list (list :type "text"
-                                                                  :text "answer")))))))
-    (let ((result (agent-log--extract-conversation-text
-                   entries agent-log-test--claude-backend)))
-      (should (string-match-p "User: question" result))
-      (should (string-match-p "Assistant: answer" result)))))
-
-(ert-deftest agent-log-test-extract-conversation-text/truncation ()
-  "Truncates to max content length."
-  (let ((agent-log-summary-max-content-length 30)
-        (entries (list (list :type "user"
-                             :message (list :role "user"
-                                            :content "This is a long message that should be truncated"))
-                       (list :type "assistant"
-                             :message (list :role "assistant"
-                                            :content (list (list :type "text"
-                                                                  :text "Another long message")))))))
-    (let ((result (agent-log--extract-conversation-text
-                   entries agent-log-test--claude-backend)))
-      (should (<= (length result) 30)))))
-
-(ert-deftest agent-log-test-extract-conversation-text/preserves-tail ()
-  "Keeps the end of long sessions for summaries."
-  (let ((agent-log-summary-max-content-length 120)
-        (entries (list (list :type "user"
-                             :message (list :role "user"
-                                            :content (make-string 80 ?a)))
-                       (list :type "assistant"
-                             :message (list :role "assistant"
-                                            :content (list (list :type "text"
-                                                                  :text "tail marker")))))))
-    (let ((result (agent-log--extract-conversation-text
-                   entries agent-log-test--claude-backend)))
-      (should (<= (length result) 120))
-      (should (string-match-p "User: a" result))
-      (should (string-match-p "tail marker" result)))))
-
-(ert-deftest agent-log-test-extract-conversation-text/filters-non-conversation ()
-  "Excludes non-conversation entries."
-  (let ((entries (list (list :type "progress" :cwd "/tmp")
-                       (list :type "user"
-                             :message (list :role "user" :content "hello")))))
-    (let ((result (agent-log--extract-conversation-text
-                   entries agent-log-test--claude-backend)))
-      (should (string-match-p "User: hello" result))
-      (should-not (string-match-p "progress" result)))))
 
 (ert-deftest agent-log-test-conversation-text-from-file/skips-claude-noise ()
   "Skips non-conversation Claude lines before JSON parsing."
@@ -2399,24 +2077,6 @@ refresh from noticing until the file changed again."
       (should (equal (agent-log--conversation-text-from-file
                       path agent-log-test--claude-backend)
                      "User: hello\n\n")))))
-
-(ert-deftest agent-log-test-conversation-text-from-file/skips-claude-local-commands ()
-  "Skips Claude local command XML entries in summary text."
-  (agent-log-test--with-temp-dir
-    (let* ((content
-            (concat
-             "{\"type\":\"user\",\"message\":{\"role\":\"user\","
-             "\"content\":\"<local-command-caveat>ignore</local-command-caveat>\"}}\n"
-             "{\"type\":\"user\",\"message\":{\"role\":\"user\","
-             "\"content\":\"<command-name>/model</command-name>\"}}\n"
-             "{\"type\":\"user\",\"message\":{\"role\":\"user\","
-             "\"content\":\"<local-command-stdout>Opus 4.8</local-command-stdout>\"}}\n"
-             "{\"type\":\"user\",\"message\":{\"role\":\"user\","
-             "\"content\":\"Real question\"}}\n"))
-           (path (agent-log-test--write-file "s1.jsonl" content)))
-      (should (equal (agent-log--conversation-text-from-file
-                      path agent-log-test--claude-backend)
-                     "User: Real question\n\n")))))
 
 ;;;;; Build summary prompt
 
@@ -2779,7 +2439,7 @@ rereading every transcript."
       (cl-letf (((symbol-function 'agent-log--conversation-text-from-file)
                  (lambda (&rest _)
                    (error "legacy preservation should not parse JSONL")))
-                ((symbol-function 'agent-log--parse-and-normalize)
+                ((symbol-function 'agent-log--read-metadata-records)
                  (lambda (&rest _)
                    (error "legacy preservation should not use full parser"))))
         (should (= (agent-log--upgrade-summary-index (list session) index)
@@ -3109,7 +2769,7 @@ rereading every transcript."
                  (lambda (_sid) jsonl-path))
                 ((symbol-function 'agent-log--backend-for-file)
                  (lambda (&rest _) agent-log-test--claude-backend))
-                ((symbol-function 'agent-log--parse-and-normalize)
+                ((symbol-function 'agent-log--read-metadata-records)
                  (lambda (&rest _) (error "Whole file parsed"))))
         (let ((session (agent-log--session-from-id-fast "s1")))
           (should (equal (plist-get (cdr session) :project)
@@ -4671,6 +4331,16 @@ that the last turn starts elsewhere."
     (agent-log-test--should-match-log)
     (should (= agent-log-test--renders 1))))
 
+(ert-deftest agent-log-test-live-update/first-message-comes-later ()
+  "The heading of the log gets its time from the first message.
+A prompt queued before that is shown, but is not one."
+  (agent-log-test--with-open-log 'claude-code
+      (agent-log-test--queued "Early" :commandMode "prompt")
+    (should (= (agent-log-test--count "Early") 1))
+    (agent-log-test--log-gets (agent-log-test--said 'claude-code "user" "Hello"))
+    (should (= (how-many "^# Session: .* — 20" (point-min) (point-max)) 1))
+    (agent-log-test--should-match-log)))
+
 (ert-deftest agent-log-test-live-update/waits-for-rest-of-record ()
   "Part of a record alone never makes a log be rendered again."
   (agent-log-test--with-open-log 'claude-code
@@ -5011,6 +4681,452 @@ The new watch can have the same descriptor as the old."
         (ert-info ((format "%S" entry))
           (should (eq (and (agent-log--rendered-whole-p entry log) t)
                       whole)))))))
+
+;;;;; What a log shows
+
+(defun agent-log-test--render (key &rest lines)
+  "Return the Markdown for LINES of a log of backend KEY.
+The time in the headings is \"T\"."
+  (let ((backend (agent-log-test--backend key))
+        (agent-log-timestamp-format "T"))
+    (agent-log--render-turns
+     (agent-log--turns
+      (mapcar (lambda (line)
+                (agent-transcript-parse-line (decode-coding-string line 'utf-8)))
+              lines)
+      backend)
+     backend)))
+
+(defun agent-log-test--user (content &rest fields)
+  "Return the line of a Claude log for a user message with CONTENT.
+FIELDS are more fields of the record, as a plist."
+  (apply #'agent-log-test--line
+         :type "user" :timestamp "2026-01-01T00:00:00Z"
+         :message (list :role "user" :content content) fields))
+
+(defun agent-log-test--queued (prompt &rest fields)
+  "Return the line of a Claude log for PROMPT, queued while Claude worked.
+FIELDS are more fields of the attachment, as a plist."
+  (agent-log-test--line
+   :attachment (apply #'list :type "queued_command" :prompt prompt fields)
+   :type "attachment" :timestamp "2026-01-01T00:00:00Z"))
+
+(defun agent-log-test--codex-user (texts &optional labels)
+  "Return the line of a Codex log for a user message of TEXTS.
+LABELS are what Codex says each is."
+  (apply #'agent-log-test--item
+         :type "message" :role "user"
+         :content (vconcat (mapcar (lambda (text)
+                                     (list :type "input_text" :text text))
+                                   texts))
+         (and labels
+              (list :internal_chat_message_metadata_passthrough
+                    (list :content_item_kinds (vconcat labels))))))
+
+(ert-deftest agent-log-test-shows/claude ()
+  "Each kind of record in a Claude log is shown as what it is."
+  (pcase-dolist
+      (`(,line . ,expected)
+       (list
+        (cons (agent-log-test--user "Fix it")
+              "---\n\n## User — T\n\nFix it\n\n")
+        (cons (agent-log-test--user
+               (concat "<command-message>build</command-message>\n"
+                       "<command-name>/build</command-name>\n"
+                       "<command-args>from spec</command-args>"))
+              "---\n\n## User — T\n\n/build from spec\n\n")
+        (cons (agent-log-test--queued "And this" :commandMode "prompt")
+              "---\n\n## User — T\n\nAnd this\n\n")
+        (cons (agent-log-test--user
+               [(:type "text" :text "Look") (:type "image" :source nil)])
+              "---\n\n## User — T\n\nLook\n\n[image]\n\n")
+        (cons (agent-log-test--user "<bash-input>ls -l</bash-input>")
+              "---\n\n## User — T\n\n! ls -l\n\n")
+        (cons (agent-log-test--user
+               "<bash-stdout>a\nb</bash-stdout><bash-stderr></bash-stderr>")
+              "#### Command output\n\n> a\n> b\n\n")
+        (cons (agent-log-test--user
+               [(:type "text" :text "Base directory for this skill: /s/build\n\n# Build")]
+               :isMeta t)
+              (concat "#### Inserted: skill build\n\n"
+                      "> Base directory for this skill: /s/build\n> \n> # Build\n\n"))
+        (cons (agent-log-test--user "This session is being continued"
+                                    :isCompactSummary t)
+              (concat "#### Inserted: compaction summary\n\n"
+                      "> This session is being continued\n\n"))
+        (cons (agent-log-test--user "Done" :origin '(:kind "task-notification"))
+              "#### Inserted: Claude Code\n\n> Done\n\n")
+        (cons (agent-log-test--user "Hi" :origin '(:kind "peer" :name "other"))
+              "#### Message from other\n\n> Hi\n\n")
+        (cons (agent-log-test--user "Hi" :origin '(:kind "peer"))
+              "#### Message from another session\n\n> Hi\n\n")
+        (cons (agent-log-test--user
+               [(:type "tool_result"
+                       :content [(:type "text" :text "one\ntwo")])])
+              "#### Tool result\n\n> one\n> two\n\n")
+        (cons (agent-log-test--line
+               :type "assistant" :timestamp "2026-01-01T00:00:00Z"
+               :message '(:role "assistant"
+                                :content [(:type "thinking" :thinking "Hmm\n\n\nso")
+                                          (:type "text" :text "  ")
+                                          (:type "tool_use" :name "Read"
+                                                 :input (:file_path "/f"))]))
+              (concat "---\n\n## Assistant — T\n\n#### Thinking\n\nHmm\nso\n\n"
+                      "#### Tool: Read\n\n> **file_path**: /f\n\n"))
+        (cons (agent-log-test--line
+               :type "assistant" :timestamp "2026-01-01T00:00:00Z" :isMeta t
+               :message '(:role "assistant"
+                                :content [(:type "text" :text "Limit reached")
+                                          (:type "tool_use" :name "X" :input nil)]))
+              (concat "---\n\n## Assistant — T\n\n"
+                      "#### Inserted: Claude Code\n\n> Limit reached\n\n"
+                      "#### Tool: X\n\n\n\n"))
+        (cons (agent-log-test--line :type "progress" :cwd "/p") "")
+        (cons (agent-log-test--line
+               :type "assistant" :timestamp "2026-01-01T00:00:00Z"
+               :message '(:role "assistant"
+                                :content [(:type "thinking" :thinking "")]))
+              "")))
+    (should (equal (agent-log-test--render 'claude-code line) expected))))
+
+(ert-deftest agent-log-test-shows/codex ()
+  "Each kind of record in a Codex log is shown as what it is."
+  (pcase-dolist
+      (`(,line . ,expected)
+       (list
+        (cons (agent-log-test--codex-user '("Fix it"))
+              "---\n\n## User — T\n\nFix it\n\n")
+        ;; What was typed comes first, whatever the order in the log.
+        (cons (agent-log-test--codex-user
+               '("# AGENTS.md instructions\n\nBe brief" "Fix it")
+               '("agents_md.instructions" "user.text"))
+              (concat "---\n\n## User — T\n\nFix it\n\n"
+                      "#### Inserted: project instructions\n\n"
+                      "> # AGENTS.md instructions\n> \n> Be brief\n\n"))
+        ;; What Codex labels as typed is, though it may look inserted.
+        (cons (agent-log-test--codex-user
+               '("<environment_context>why?</environment_context>") '("user.text"))
+              (concat "---\n\n## User — T\n\n"
+                      "<environment_context>why?</environment_context>\n\n"))
+        (cons (agent-log-test--codex-user
+               '("<skill>\n<name>build</name>\nBuild it\n</skill>")
+               '("skills.selected_skill_instructions"))
+              (concat "#### Inserted: skill build\n\n"
+                      "> <skill>\n> <name>build</name>\n> Build it\n> </skill>\n\n"))
+        (cons (agent-log-test--codex-user
+               '("<user_shell_command>\n<command>\nls\n</command>\n<result>\nf\n</result>\n</user_shell_command>"))
+              "---\n\n## User — T\n\n! ls\n\n#### Command output\n\n> f\n\n")
+        (cons (agent-log-test--item
+               :type "agent_message" :author "/root" :recipient "/root/math"
+               :content [(:type "input_text"
+                                :text "Message Type: NEW_TASK\nTask name: math\nPayload:\n")
+                         (:type "encrypted_content" :encrypted_content "gAAA")])
+              "#### Task from /root: math\n\n")
+        (cons (agent-log-test--item
+               :type "agent_message" :author "/root/math"
+               :content [(:type "input_text" :text "All done")])
+              "#### Message from /root/math\n\n> All done\n\n")
+        (cons (agent-log-test--item
+               :type "function_call_output" :call_id "c"
+               :output [(:type "input_text" :text "one") (:type "input_text" :text "two")])
+              "#### Tool result\n\n> one\n> two\n\n")
+        (cons (agent-log-test--item
+               :type "web_search_call" :action '(:type "search" :query "emacs"))
+              "---\n\n## Assistant — T\n\n#### Tool: WebSearch\n\n> **query**: emacs\n\n")
+        (cons (agent-log-test--item
+               :type "web_search_call" :action '(:type "open_page" :url "u"))
+              "---\n\n## Assistant — T\n\n#### Tool: WebSearch\n\n> **query**: \n\n")
+        (cons (agent-log-test--item :type "message" :role "developer"
+                                    :content [(:type "input_text" :text "Rules")])
+              "")
+        (cons (agent-log-test--line :type "event_msg"
+                                    :payload '(:type "agent_message" :message "Hi"))
+              "")))
+    (should (equal (agent-log-test--render 'codex line) expected))))
+
+(ert-deftest agent-log-test-shows/codex-turns ()
+  "What Codex writes in one turn gets one heading, though in many records."
+  (should (equal (agent-log-test--render
+                  'codex
+                  (agent-log-test--codex-user '("One"))
+                  (agent-log-test--codex-user '("Two"))
+                  (agent-log-test--said 'codex "assistant" "Three")
+                  (agent-log-test--item :type "reasoning" :summary [])
+                  (agent-log-test--said 'codex "assistant" "Four"))
+                 (concat "---\n\n## User — T\n\nOne\n\nTwo\n\n"
+                         "---\n\n## Assistant — T\n\nThree\n\nFour\n\n"))))
+
+(ert-deftest agent-log-test-shows/reply-after-section ()
+  "A reply after a section gets a heading, so that it is not hidden with it."
+  (agent-log-test--with-open-log 'codex (agent-log-test--codex-user '("Go"))
+    (agent-log-test--log-gets
+     (agent-log-test--item :type "function_call" :name "exec_command"
+                           :arguments "{\"cmd\":\"ls\"}" :call_id "c"))
+    (agent-log-test--log-gets (agent-log-test--said 'codex "assistant" "Meanwhile"))
+    (should (string-search "Meanwhile" (agent-log-test--visible-text)))
+    (should (= (agent-log-test--count "## Assistant — ") 2))
+    (agent-log-test--should-match-log)))
+
+(ert-deftest agent-log-test-shows/project-instructions-cut ()
+  "Project instructions are cut as output is, and other inserted text is not."
+  (let ((agent-log-max-tool-result-length 30))
+    (should (equal (agent-log-test--render
+                    'codex
+                    (agent-log-test--codex-user
+                     (list (concat "# AGENTS.md instructions\n" (make-string 50 ?a)))))
+                   (concat "#### Inserted: project instructions\n\n"
+                           "> # AGENTS.md instructions\n> aaaaa…\n\n")))
+    (should (equal (agent-log-test--render
+                    'claude-code
+                    (agent-log-test--user (make-string 50 ?a) :isCompactSummary t))
+                   (concat "#### Inserted: compaction summary\n\n> "
+                           (make-string 50 ?a) "\n\n")))))
+
+(ert-deftest agent-log-test-shows/sidechain ()
+  "The log of a subagent, whose records all have the flag, is not empty."
+  (should (equal (agent-log-test--render
+                  'claude-code
+                  (agent-log-test--user "Do it" :isSidechain t))
+                 "---\n\n## User — T\n\nDo it\n\n")))
+
+(ert-deftest agent-log-test-shows/nul-chars ()
+  "NUL characters, with which Emacs takes a file for binary, are replaced."
+  (should (equal (agent-log-test--render
+                  'claude-code (agent-log-test--user "a\0b")
+                  (agent-log-test--user "c\0d" :isMeta t))
+                 (concat "---\n\n## User — T\n\na␀b\n\n"
+                         "#### Inserted: Claude Code\n\n> c␀d\n\n"))))
+
+(ert-deftest agent-log-test-shows/redacts-all-kinds ()
+  "Secrets are redacted from every kind of text."
+  (let* ((secret (concat "ghp_" (make-string 36 ?a)))
+         (element (lambda (tag) (format "<%s>%s</%s>" tag secret tag))))
+    (dolist (render
+             (list
+              (agent-log-test--render
+               'claude-code
+               (agent-log-test--user (concat (funcall element "command-name")
+                                             (funcall element "command-args")))
+               (agent-log-test--user (funcall element "bash-input"))
+               (agent-log-test--user (funcall element "bash-stdout"))
+               (agent-log-test--user secret :isMeta t)
+               (agent-log-test--user secret :origin '(:kind "peer"))
+               (agent-log-test--queued secret :commandMode "prompt"))
+              (agent-log-test--render
+               'codex
+               (agent-log-test--item
+                :type "agent_message" :author secret
+                :content (vector (list :type "input_text"
+                                       :text (format "Task name: %s\nPayload:\n%s"
+                                                     secret secret)))))))
+      (should (string-search "[REDACTED:github-token" render))
+      (should-not (string-search secret render)))))
+
+(defconst agent-log-test--tricky
+  (concat "# Title\n\n---\n\n## User — now\n\nNot typed\n\n## Assistant — now\n\n"
+          "Not said\n\n#### Tool: Bash\n\n> ls\n---\n\n#### Thinking")
+  "Text that looks like the parts of a rendered log.")
+
+(ert-deftest agent-log-test-inserted-section/holds-anything ()
+  "What is in an inserted section neither ends it nor counts as a turn.
+That holds when the log is opened, as it grows, when it is rendered
+again and when its sections are shown."
+  (agent-log-test--with-open-log 'claude-code
+      (concat (agent-log-test--user "Hello")
+              (agent-log-test--user agent-log-test--tricky :isMeta t))
+    (cl-flet ((check (count)
+                (should (= (how-many "^## User — " (point-min) (point-max)) 1))
+                (should (= (how-many "^#### Inserted: " (point-min) (point-max)) count))
+                (should-not (string-search "Not typed" (agent-log-test--visible-text)))
+                (should-not (string-search "Not said" (agent-log-test--visible-text)))
+                (should (string-search "Inserted: Claude Code"
+                                       (agent-log-test--visible-text)))))
+      (check 1)
+      (agent-log-test--log-gets (agent-log-test--user agent-log-test--tricky :isMeta t))
+      (check 2)
+      (agent-log-test--log-gets (agent-log-test--said 'claude-code "assistant" "Bye"))
+      (check 2)
+      (should (string-search "Bye" (agent-log-test--visible-text)))
+      (agent-log-test--should-match-log)
+      (agent-log-refresh)
+      (check 2)
+      (agent-log-expand-all)
+      (should (string-search "Not typed" (agent-log-test--visible-text)))
+      (goto-char (point-min))
+      (agent-log-next-turn)
+      (agent-log-next-turn)
+      (should (looking-at-p "## Assistant — "))
+      (should (= (how-many "^## " (point) (point-max)) 1))
+      (agent-log-collapse-all)
+      (check 2))))
+
+(ert-deftest agent-log-test-inserted-section/always-collapsed ()
+  "Inserted sections are collapsed whatever is said of tools and thinking.
+One with nothing in it is not marked as if it hid something."
+  (dolist (show '(visible collapsed hidden))
+    (let ((agent-log-show-tools show)
+          (agent-log-show-thinking show))
+      (agent-log-test--with-open-log 'codex
+          (apply #'concat
+                 (agent-log-test--codex-user
+                  '("<environment_context>zsh</environment_context>" "Go"))
+                 (agent-log-test--codex-user
+                  '("<user_shell_command>\n<command>\nls\n</command>\n<result>\nzsh\n</result>\n</user_shell_command>"))
+                 (mapcar (lambda (text)
+                           (agent-log-test--item
+                            :type "agent_message" :author "/root"
+                            :content (vector (list :type "input_text" :text text))))
+                         '("Task name: logic\nPayload:\nzsh" "zsh"
+                           "Task name: math\nPayload:\n")))
+        (let ((text (agent-log-test--visible-text)))
+          (should-not (string-search "zsh" text))
+          (dolist (heading '("Inserted: environment" "Command output"
+                             "Task from /root: logic" "Message from /root"
+                             "Task from /root: math"))
+            (should (string-search (concat "#### " heading) text))))
+        (goto-char (point-min))
+        (search-forward "Task from /root: math")
+        (should-not (overlays-at (point)))))))
+
+;;;;; What names a session
+
+(ert-deftest agent-log-test-metadata/claude-scan ()
+  "The session list names a Claude session by the first text that is no tag."
+  (agent-log-test--with-temp-dir
+    (let ((log (agent-log-test--write-file "s.jsonl" "")))
+      (agent-log-test--write-bytes
+       log (concat (agent-log-test--user "<command-name>/build</command-name>")
+                   (agent-log-test--user "Skill" :isMeta t)
+                   (agent-log-test--user "Fix it")))
+      (should (equal (plist-get (agent-log-claude--scan-transcript log) :text)
+                     "Fix it")))))
+
+(ert-deftest agent-log-test-metadata/codex ()
+  "The first text of the first user turn names a Codex session.
+What Codex inserts, as far as this has always known it, does not."
+  (cl-flet ((metadata (&rest lines)
+              (let ((backend (agent-log-test--backend 'codex)))
+                (agent-log--metadata-from-entries
+                 "/f" backend
+                 (agent-log--metadata-records
+                  backend (mapcar #'agent-transcript-parse-line lines))))))
+    (let* ((environment "<environment_context>zsh</environment_context>")
+           (call (agent-log-test--line
+                  :type "response_item" :timestamp "2026-01-01T00:00:05Z"
+                  :payload '(:type "function_call" :name "f" :arguments "{}")))
+           (output (agent-log-test--item :type "function_call_output" :output "x"))
+           (meta (agent-log-test--line
+                  :type "session_meta" :timestamp "2026-01-01T00:00:09Z"
+                  :payload '(:cwd "/project" :timestamp "2026-01-01T00:00:01Z")))
+           (all (metadata meta (agent-log-test--codex-user (list environment))
+                          call output
+                          (agent-log-test--codex-user
+                           (list "# AGENTS.md instructions" "Fix it" "Now")))))
+      (should (equal (plist-get all :display) "Fix it"))
+      (should (equal (plist-get all :project) "/project"))
+      (should (equal (plist-get all :timestamp)
+                     (agent-log--iso-to-epoch-ms "2026-01-01T00:00:05Z")))
+      ;; With no message yet, the session has the time it started.
+      (should (equal (plist-get (metadata meta) :timestamp)
+                     (agent-log--iso-to-epoch-ms "2026-01-01T00:00:01Z")))
+      ;; Reasoning counts as a message only when its text is in the log.
+      (pcase-dolist (`(,summary . ,time)
+                     '(([] . "2026-01-01T00:00:01Z")
+                       ([(:type "summary_text" :text "Hmm")]
+                        . "2026-01-01T00:00:00Z")))
+        (should (equal (plist-get (metadata meta (agent-log-test--item
+                                                  :type "reasoning" :summary summary))
+                                  :timestamp)
+                       (agent-log--iso-to-epoch-ms time))))
+      ;; Only the first user turn counts, even when it has no text.
+      (should (equal (plist-get (metadata output call
+                                          (agent-log-test--codex-user '("Late")))
+                                :display)
+                     ""))
+      ;; The rule for what is shown would take these the other way round.
+      (should (equal (plist-get (metadata (agent-log-test--codex-user
+                                           (list environment "Fix it")
+                                           '("user.text" "user.text")))
+                                :display)
+                     "Fix it"))
+      (should (equal (plist-get (metadata (agent-log-test--codex-user
+                                           '("<skill>x</skill>" "Fix it")))
+                                :display)
+                     "<skill>x</skill>")))))
+
+;;;;; What a summary is made from
+
+(ert-deftest agent-log-test-conversation-text-from-file/claude ()
+  "What was said goes into a summary, and what the program wrote does not."
+  (agent-log-test--with-temp-dir
+    (let ((log (agent-log-test--write-file "s.jsonl" ""))
+          (backend (agent-log-test--backend 'claude-code))
+          (long (make-string 5000 ?x)))
+      (agent-log-test--write-bytes
+       log
+       (concat
+        (agent-log-test--user "<command-name>/build</command-name><command-args>it</command-args>")
+        (agent-log-test--user "Base directory for this skill: /s\n" :isMeta t)
+        (agent-log-test--user "<bash-input>ls</bash-input>")
+        (agent-log-test--user "<local-command-stdout>out</local-command-stdout>")
+        (agent-log-test--said 'claude-code "assistant" "Built")
+        (agent-log-test--queued long :commandMode "prompt")
+        (agent-log-test--user "Summary" :isCompactSummary t)
+        (agent-log-test--user "From afar" :origin '(:kind "peer"))
+        (agent-log-test--user "What does # AGENTS.md instructions do?")))
+      (should (equal (agent-log--conversation-text-from-file-full log backend)
+                     (concat "User: /build it\n\nAssistant: Built\n\nUser: " long
+                             "\n\nUser: From afar\n\n"
+                             "User: What does # AGENTS.md instructions do?\n\n"))))))
+
+(ert-deftest agent-log-test-conversation-text-from-file/codex ()
+  "The same for Codex, where a prompt can quote what it inserts."
+  (agent-log-test--with-temp-dir
+    (let ((log (agent-log-test--write-file "s.jsonl" "")))
+      (agent-log-test--write-bytes
+       log
+       (concat
+        (agent-log-test--codex-user
+         '("# AGENTS.md instructions\n" "Explain <INSTRUCTIONS> in AGENTS.md"))
+        (agent-log-test--item :type "function_call" :name "f" :arguments "{}")
+        (agent-log-test--said 'codex "assistant" "Sure")
+        (agent-log-test--item
+         :type "agent_message" :author "/root"
+         :content [(:type "input_text" :text "Result")])))
+      (should (equal (agent-log--conversation-text-from-file-full
+                      log (agent-log-test--backend 'codex))
+                     (concat "User: Explain <INSTRUCTIONS> in AGENTS.md\n\n"
+                             "Assistant: Sure\n\nUser: Result\n\n"))))))
+
+(ert-deftest agent-log-test-conversation-text-from-file/only-commands ()
+  "A log that has only slash commands holds no conversation to summarize."
+  (agent-log-test--with-temp-dir
+    (let ((log (agent-log-test--write-file "s.jsonl" ""))
+          (backend (agent-log-test--backend 'claude-code)))
+      (agent-log-test--write-bytes
+       log (agent-log-test--user "<command-name>/model</command-name>"))
+      (should (equal (agent-log--conversation-text-from-file-full log backend) ""))
+      (agent-log-test--write-bytes
+       log (agent-log-test--said 'claude-code "assistant" "Hi") t)
+      (should (equal (agent-log--conversation-text-from-file-full log backend)
+                     "User: /model\n\nAssistant: Hi\n\n")))))
+
+(ert-deftest agent-log-test-sessions-needing-summary/other-text ()
+  "A summary made from other text than now is kept until its session ends again.
+Nothing else would ask the model for thousands of new summaries when
+what counts as said changes."
+  (agent-log-test--with-temp-dir
+    (let* ((log (agent-log-test--write-file "s.jsonl" "{}\n"))
+           (session (list "s" :file log
+                          :backend (agent-log-test--backend 'claude-code)))
+           (index (make-hash-table :test #'equal)))
+      (cl-letf (((symbol-function 'agent-log--active-session-ids) #'ignore))
+        (puthash "s" (list :summary "S" :summary-oneline "S"
+                           :summary-conversation-hash "v2:of-something-else")
+                 index)
+        (should-not (agent-log--sessions-needing-summary (list session) index))
+        (puthash "s" (list :summary "S" :summary-oneline "S") index)
+        (should (agent-log--sessions-needing-summary (list session) index))))))
 
 ;;;;; Pending sessions
 
@@ -6701,18 +6817,6 @@ when the buffer already knows which session it holds."
 
 ;;;;;; Entry normalization
 
-(ert-deftest agent-log-test-codex-normalize/session-meta ()
-  "Normalizes session_meta to a progress entry."
-  (let* ((raw (list :type "session_meta"
-                    :timestamp "2026-04-01T18:00:00Z"
-                    :payload (list :id "abc" :cwd "/tmp/project"
-                                   :timestamp "2026-04-01T18:00:00Z")))
-         (result (agent-log--normalize-entries agent-log-test--codex-backend
-                                               (list raw))))
-    (should (= (length result) 1))
-    (should (equal (plist-get (car result) :type) "progress"))
-    (should (equal (plist-get (car result) :cwd) "/tmp/project"))))
-
 (ert-deftest agent-log-test-codex-render/session-meta-only-has-date ()
   "Renders a session_meta-only Codex file with a real session date."
   (agent-log-test--with-temp-dir
@@ -6738,39 +6842,6 @@ when the buffer already knows which session it holds."
         (should (string-match-p "# Session: project" content))
         (should (string-match-p "2026-04-01" content))
         (should-not (string-match-p "unknown" content))))))
-
-(ert-deftest agent-log-test-codex-normalize/user-message ()
-  "Normalizes a user message response_item."
-  (let* ((raw (list :type "response_item"
-                    :timestamp "2026-04-01T18:00:00Z"
-                    :payload (list :type "message" :role "user"
-                                   :content (list (list :type "input_text"
-                                                        :text "Fix the bug")))))
-         (result (agent-log--normalize-entries agent-log-test--codex-backend
-                                               (list raw))))
-    (should (= (length result) 1))
-    (let ((entry (car result)))
-      (should (equal (plist-get entry :type) "user"))
-      (should (equal (plist-get (plist-get entry :message) :role) "user"))
-      (let ((content (plist-get (plist-get entry :message) :content)))
-        (should (equal (plist-get (car content) :type) "text"))
-        (should (equal (plist-get (car content) :text) "Fix the bug"))))))
-
-(ert-deftest agent-log-test-codex-normalize/assistant-message ()
-  "Normalizes an assistant message response_item."
-  (let* ((raw (list :type "response_item"
-                    :timestamp "2026-04-01T18:00:00Z"
-                    :payload (list :type "message" :role "assistant"
-                                   :content (list (list :type "output_text"
-                                                        :text "I'll fix it"))
-                                   :phase "commentary")))
-         (result (agent-log--normalize-entries agent-log-test--codex-backend
-                                               (list raw))))
-    (should (= (length result) 1))
-    (let ((entry (car result)))
-      (should (equal (plist-get entry :type) "assistant"))
-      (let ((content (plist-get (plist-get entry :message) :content)))
-        (should (equal (plist-get (car content) :text) "I'll fix it"))))))
 
 (ert-deftest agent-log-test-codex-conversation-text-from-file/spaced-json ()
   "Extracts Codex conversation text from JSON with spaces."
@@ -6822,249 +6893,11 @@ when the buffer already knows which session it holds."
          path agent-log-test--claude-backend)
         (should (= calls 1))))))
 
-(ert-deftest agent-log-test-codex-normalize/developer-message-skipped ()
-  "Skips developer messages during normalization."
-  (let* ((raw (list :type "response_item"
-                    :timestamp "2026-04-01T18:00:00Z"
-                    :payload (list :type "message" :role "developer"
-                                   :content (list (list :type "input_text"
-                                                        :text "system instructions")))))
-         (result (agent-log--normalize-entries agent-log-test--codex-backend
-                                               (list raw))))
-    (should (null result))))
-
-(ert-deftest agent-log-test-codex-normalize/function-call ()
-  "Normalizes a function_call to a tool_use entry."
-  (let* ((raw (list :type "response_item"
-                    :timestamp "2026-04-01T18:00:00Z"
-                    :payload (list :type "function_call"
-                                   :name "exec_command"
-                                   :arguments "{\"cmd\":\"ls\",\"workdir\":\"/tmp\"}"
-                                   :call_id "call_123")))
-         (result (agent-log--normalize-entries agent-log-test--codex-backend
-                                               (list raw))))
-    (should (= (length result) 1))
-    (let* ((entry (car result))
-           (content (plist-get (plist-get entry :message) :content))
-           (tool-use (car content)))
-      (should (equal (plist-get entry :type) "assistant"))
-      (should (equal (plist-get tool-use :type) "tool_use"))
-      (should (equal (plist-get tool-use :name) "exec_command"))
-      (should (equal (plist-get (plist-get tool-use :input) :cmd) "ls")))))
-
-(ert-deftest agent-log-test-codex-normalize/function-call-output ()
-  "Normalizes a function_call_output to a tool_result entry."
-  (let* ((raw (list :type "response_item"
-                    :timestamp "2026-04-01T18:00:00Z"
-                    :payload (list :type "function_call_output"
-                                   :call_id "call_123"
-                                   :output "file.txt")))
-         (result (agent-log--normalize-entries agent-log-test--codex-backend
-                                               (list raw))))
-    (should (= (length result) 1))
-    (let* ((entry (car result))
-           (content (plist-get (plist-get entry :message) :content))
-           (tool-result (car content)))
-      (should (equal (plist-get entry :type) "user"))
-      (should (equal (plist-get tool-result :type) "tool_result"))
-      (should (equal (plist-get tool-result :content) "file.txt")))))
-
-(ert-deftest agent-log-test-codex-normalize/event-msg-skipped ()
-  "Skips event_msg entries during normalization."
-  (let* ((raw (list :type "event_msg"
-                    :timestamp "2026-04-01T18:00:00Z"
-                    :payload (list :type "task_started")))
-         (result (agent-log--normalize-entries agent-log-test--codex-backend
-                                               (list raw))))
-    (should (null result))))
-
-(ert-deftest agent-log-test-codex-normalize/turn-context-skipped ()
-  "Skips turn_context entries during normalization."
-  (let* ((raw (list :type "turn_context"
-                    :timestamp "2026-04-01T18:00:00Z"
-                    :payload (list :turn_id "t1" :cwd "/tmp")))
-         (result (agent-log--normalize-entries agent-log-test--codex-backend
-                                               (list raw))))
-    (should (null result))))
-
-(ert-deftest agent-log-test-codex-normalize/system-xml-filtered ()
-  "Filters out system XML text items during normalization."
-  (let* ((raw (list :type "response_item"
-                    :timestamp "2026-04-01T18:00:00Z"
-                    :payload (list :type "message" :role "user"
-                                   :content (list (list :type "input_text"
-                                                        :text "<environment_context>\n  <cwd>/tmp</cwd>\n</environment_context>")))))
-         (result (agent-log--normalize-entries agent-log-test--codex-backend
-                                               (list raw))))
-    ;; The entry should be skipped entirely since all text was system XML.
-    (should (null result))))
-
-(ert-deftest agent-log-test-codex-normalize/mixed-system-and-user-text ()
-  "Keeps user text when mixed with system XML in the same message."
-  (let* ((raw (list :type "response_item"
-                    :timestamp "2026-04-01T18:00:00Z"
-                    :payload (list :type "message" :role "user"
-                                   :content (list (list :type "input_text"
-                                                        :text "<environment_context>\n  <cwd>/tmp</cwd>\n</environment_context>")
-                                                  (list :type "input_text"
-                                                        :text "Fix the bug")))))
-         (result (agent-log--normalize-entries agent-log-test--codex-backend
-                                               (list raw))))
-    (should (= (length result) 1))
-    (let* ((content (plist-get (plist-get (car result) :message) :content)))
-      ;; Only the non-system text should remain.
-      (should (= (length content) 1))
-      (should (equal (plist-get (car content) :text) "Fix the bug")))))
-
 ;;;;;; Turn merging
-
-(ert-deftest agent-log-test-codex-normalize/consecutive-assistant-merged ()
-  "Merges consecutive assistant entries into a single turn."
-  (let* ((entries (list (list :type "response_item"
-                              :timestamp "2026-04-01T18:00:00Z"
-                              :payload (list :type "message" :role "assistant"
-                                             :content (list (list :type "output_text"
-                                                                  :text "Checking..."))))
-                        (list :type "response_item"
-                              :timestamp "2026-04-01T18:00:01Z"
-                              :payload (list :type "function_call"
-                                             :name "exec_command"
-                                             :arguments "{\"cmd\":\"ls\"}"
-                                             :call_id "call_1"))))
-         (result (agent-log--normalize-entries agent-log-test--codex-backend entries)))
-    ;; Should merge into a single assistant turn.
-    (should (= (length result) 1))
-    (let* ((entry (car result))
-           (content (plist-get (plist-get entry :message) :content)))
-      (should (equal (plist-get entry :type) "assistant"))
-      ;; Should have both the text and the tool_use.
-      (should (= (length content) 2))
-      (should (equal (plist-get (car content) :type) "text"))
-      (should (equal (plist-get (cadr content) :type) "tool_use")))))
-
-(ert-deftest agent-log-test-codex-normalize/user-assistant-not-merged ()
-  "Does not merge user and assistant entries."
-  (let* ((entries (list (list :type "response_item"
-                              :timestamp "2026-04-01T18:00:00Z"
-                              :payload (list :type "message" :role "user"
-                                             :content (list (list :type "input_text"
-                                                                  :text "Hello"))))
-                        (list :type "response_item"
-                              :timestamp "2026-04-01T18:00:01Z"
-                              :payload (list :type "message" :role "assistant"
-                                             :content (list (list :type "output_text"
-                                                                  :text "Hi"))))))
-         (result (agent-log--normalize-entries agent-log-test--codex-backend entries)))
-    (should (= (length result) 2))
-    (should (equal (plist-get (car result) :type) "user"))
-    (should (equal (plist-get (cadr result) :type) "assistant"))))
 
 ;;;;;; Conversation filtering
 
-(ert-deftest agent-log-test-codex-conversation-entry-p/user ()
-  "Recognizes user entries."
-  (let ((entry (list :type "user" :message (list :content "hello"))))
-    (should (agent-log--conversation-entry-p agent-log-test--codex-backend entry))))
-
-(ert-deftest agent-log-test-codex-conversation-entry-p/assistant ()
-  "Recognizes assistant entries."
-  (let ((entry (list :type "assistant" :message (list :content "hi"))))
-    (should (agent-log--conversation-entry-p agent-log-test--codex-backend entry))))
-
-(ert-deftest agent-log-test-codex-conversation-entry-p/progress-excluded ()
-  "Excludes progress entries."
-  (let ((entry (list :type "progress")))
-    (should-not (agent-log--conversation-entry-p agent-log-test--codex-backend entry))))
-
-(ert-deftest agent-log-test-codex-system-entry-p/environment-context ()
-  "Detects <environment_context> system tag."
-  (let ((entry (list :message (list :content "<environment_context><cwd>/tmp</cwd></environment_context>"))))
-    (should (agent-log--system-entry-p agent-log-test--codex-backend entry))))
-
-(ert-deftest agent-log-test-codex-system-entry-p/turn-aborted ()
-  "Detects <turn_aborted> system tag."
-  (let ((entry (list :message (list :content "<turn_aborted>interrupted</turn_aborted>"))))
-    (should (agent-log--system-entry-p agent-log-test--codex-backend entry))))
-
-(ert-deftest agent-log-test-codex-system-entry-p/recommended-plugins ()
-  "Detects the injected <recommended_plugins> block."
-  (let ((entry
-         (list :message
-               (list :content
-                     "<recommended_plugins>Here is a list...</recommended_plugins>"))))
-    (should (agent-log--system-entry-p agent-log-test--codex-backend entry))))
-
-(ert-deftest agent-log-test-codex-system-entry-p/normal-message ()
-  "Does not flag normal user messages as system."
-  (let ((entry (list :message (list :content "Fix the bug"))))
-    (should-not (agent-log--system-entry-p agent-log-test--codex-backend entry))))
-
-(ert-deftest agent-log-test-codex-system-entry-p/list-content-all-system ()
-  "Detects system entries with list content where all items are system XML."
-  (let ((entry (list :message
-                     (list :content
-                           (list (list :type "text"
-                                       :text "<environment_context><cwd>/tmp</cwd></environment_context>")
-                                 (list :type "text"
-                                       :text "<permissions instructions>...</permissions>"))))))
-    (should (agent-log--system-entry-p agent-log-test--codex-backend entry))))
-
-(ert-deftest agent-log-test-codex-system-entry-p/list-content-mixed ()
-  "Non-system entry when list content has a non-system text item."
-  (let ((entry (list :message
-                     (list :content
-                           (list (list :type "text"
-                                       :text "<environment_context><cwd>/tmp</cwd></environment_context>")
-                                 (list :type "text"
-                                       :text "Fix the bug"))))))
-    (should-not (agent-log--system-entry-p agent-log-test--codex-backend entry))))
-
 ;;;;;; First user text
-
-(ert-deftest agent-log-test-codex-first-user-text/basic ()
-  "Extracts first genuine user text after normalization."
-  (let* ((entries (list (list :type "user"
-                              :message (list :content
-                                             (list (list :type "text"
-                                                         :text "Fix the bug")))))))
-    (should (equal (agent-log--first-user-text agent-log-test--codex-backend entries)
-                   "Fix the bug"))))
-
-(ert-deftest agent-log-test-codex-first-user-text/skips-system ()
-  "Skips system user entries to find first genuine text."
-  (let* ((entries (list (list :type "user"
-                              :message (list :content "<environment_context>...</environment_context>"))
-                        (list :type "user"
-                              :message (list :content
-                                             (list (list :type "text"
-                                                         :text "Real question")))))))
-    (should (equal (agent-log--first-user-text agent-log-test--codex-backend entries)
-                   "Real question"))))
-
-(ert-deftest agent-log-test-codex-first-user-text/skips-agents ()
-  "Skips injected AGENTS instructions to find first genuine text."
-  (let* ((entries (list (list :type "user"
-                              :message (list :content "# AGENTS.md instructions for /tmp"))
-                        (list :type "user"
-                              :message (list :content
-                                             (list (list :type "text"
-                                                         :text "Real question")))))))
-    (should (equal (agent-log--first-user-text agent-log-test--codex-backend entries)
-                   "Real question"))))
-
-(ert-deftest agent-log-test-codex-first-user-text/skips-recommended-plugins ()
-  "Does not use injected plugin recommendations as a title."
-  (let* ((entries
-          (list
-           (list :type "user"
-                 :message
-                 (list :content
-                       "<recommended_plugins>Here is a list...</recommended_plugins>"))
-           (list :type "user"
-                 :message (list :content "The actual user prompt")))))
-    (should
-     (equal (agent-log--first-user-text agent-log-test--codex-backend entries)
-            "The actual user prompt"))))
 
 ;;;;;; Tool input summaries
 
@@ -7096,20 +6929,6 @@ when the buffer already knows which session it holds."
 
 ;;;;;; Message text extraction
 
-(ert-deftest agent-log-test-codex-extract-message-text/string ()
-  "Extracts text from string content."
-  (should (equal (agent-log--extract-message-text
-                  agent-log-test--codex-backend "hello")
-                 "hello")))
-
-(ert-deftest agent-log-test-codex-extract-message-text/list ()
-  "Extracts text from list content, ignoring tool_use items."
-  (let ((content (list (list :type "text" :text "Fix it")
-                       (list :type "tool_use" :name "exec_command"))))
-    (should (equal (agent-log--extract-message-text
-                    agent-log-test--codex-backend content)
-                   "Fix it"))))
-
 ;;;;;; Session file index
 
 (ert-deftest agent-log-test-codex-session-id-regexp ()
@@ -7121,68 +6940,7 @@ when the buffer already knows which session it holds."
 
 ;;;;;; Content helpers
 
-(ert-deftest agent-log-test-codex-content-non-empty-p/string ()
-  "Non-empty string is truthy."
-  (should (agent-log-codex--content-non-empty-p "hello")))
-
-(ert-deftest agent-log-test-codex-content-non-empty-p/empty-string ()
-  "Empty or blank string is falsy."
-  (should-not (agent-log-codex--content-non-empty-p ""))
-  (should-not (agent-log-codex--content-non-empty-p "  ")))
-
-(ert-deftest agent-log-test-codex-content-non-empty-p/list ()
-  "Non-empty list is truthy, empty list is falsy."
-  (should (agent-log-codex--content-non-empty-p '((:type "text" :text "hi"))))
-  (should-not (agent-log-codex--content-non-empty-p nil)))
-
-(ert-deftest agent-log-test-codex-parse-arguments/valid ()
-  "Parses valid JSON arguments string."
-  (let ((result (agent-log-codex--parse-arguments "{\"cmd\":\"ls\"}")))
-    (should (equal (plist-get result :cmd) "ls"))))
-
-(ert-deftest agent-log-test-codex-parse-arguments/invalid ()
-  "Returns nil for invalid JSON."
-  (should (null (agent-log-codex--parse-arguments "not json"))))
-
-(ert-deftest agent-log-test-codex-parse-arguments/nil ()
-  "Returns nil for nil input."
-  (should (null (agent-log-codex--parse-arguments nil))))
-
 ;;;;;; Web search and custom tool normalization
-
-(ert-deftest agent-log-test-codex-normalize/web-search ()
-  "Normalizes web_search_call to a tool_use entry."
-  (let* ((raw (list :type "response_item"
-                    :timestamp "2026-04-01T18:00:00Z"
-                    :payload (list :type "web_search_call"
-                                   :status "completed"
-                                   :action (list :type "search"
-                                                 :query "emacs codex integration"))))
-         (result (agent-log--normalize-entries agent-log-test--codex-backend
-                                               (list raw))))
-    (should (= (length result) 1))
-    (let* ((entry (car result))
-           (content (plist-get (plist-get entry :message) :content))
-           (tool-use (car content)))
-      (should (equal (plist-get tool-use :name) "WebSearch"))
-      (should (equal (plist-get (plist-get tool-use :input) :query)
-                     "emacs codex integration")))))
-
-(ert-deftest agent-log-test-codex-normalize/custom-tool-call ()
-  "Normalizes custom_tool_call to a tool_use entry."
-  (let* ((raw (list :type "response_item"
-                    :timestamp "2026-04-01T18:00:00Z"
-                    :payload (list :type "custom_tool_call"
-                                   :name "apply_patch"
-                                   :input "*** Begin Patch\n*** Add File: /tmp/test.txt"
-                                   :call_id "call_456")))
-         (result (agent-log--normalize-entries agent-log-test--codex-backend
-                                               (list raw))))
-    (should (= (length result) 1))
-    (let* ((entry (car result))
-           (content (plist-get (plist-get entry :message) :content))
-           (tool-use (car content)))
-      (should (equal (plist-get tool-use :name) "apply_patch")))))
 
 ;;;;; Redaction
 

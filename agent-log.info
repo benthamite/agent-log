@@ -42,6 +42,7 @@ User options
 * Backend configuration::
 * Directory configuration::
 * Display of thinking and tool sections::
+* What you typed and what was inserted::
 * Timestamps::
 * Tool output limits::
 * Session browser options::
@@ -136,13 +137,13 @@ reach Agent Log.
 
    The package supports multiple backends through a generic interface
 based on ‘cl-defstruct’ and ‘cl-defmethod’.  Each backend knows how to
-discover sessions, parse its tool's JSONL format, and normalize entries
-into a canonical representation that the rendering pipeline, session
-browser, and AI features operate on.  Currently supported backends are
-Claude Code (‘agent-log-claude.el’) and Codex (‘agent-log-codex.el’).
-By default, the package auto-detects which tools are installed and
-activates the corresponding backends (*note Backend configuration:
-Backend configuration.).
+discover sessions, and summarize its tool's calls.  What a record of a
+log holds, in either tool's format, is told by the package
+‘agent-transcript’, which ‘agent’ uses too.  Currently supported
+backends are Claude Code (‘agent-log-claude.el’) and Codex
+(‘agent-log-codex.el’).  By default, the package auto-detects which
+tools are installed and activates the corresponding backends (*note
+Backend configuration: Backend configuration.).
 
    The package maintains a mirror directory of pre-rendered Markdown
 files, organized by project.  This means that standard tools such as
@@ -165,9 +166,10 @@ without any special integration.
      detects JSONL changes and brings both the ‘.md’ file on disk and
      the open buffer up to date (*note Live updates: Live updates.).
    • *Outline navigation*.  Rendered buffers use ‘outline-minor-mode’
-     for folding tool calls, thinking blocks, and tool results.
-     Dedicated keybindings jump between conversation turns (*note
-     Navigation: Navigation.).
+     for folding tool calls, thinking blocks, tool results, and text
+     that the agent's program inserted rather than you.  Dedicated
+     keybindings jump between conversation turns (*note Navigation:
+     Navigation.).
    • *Smart tool summaries*.  Each tool call is summarized by its most
      relevant input—the file path for Read/Write, the command for Bash,
      the pattern for Grep, and so on.
@@ -271,6 +273,7 @@ browse them interactively with ‘M-x customize-group RET agent-log RET’.
 * Backend configuration::
 * Directory configuration::
 * Display of thinking and tool sections::
+* What you typed and what was inserted::
 * Timestamps::
 * Tool output limits::
 * Session browser options::
@@ -335,7 +338,7 @@ Session discovery, transcript lookup, and resume all use this same
 resolved home.
 
 
-File: agent-log.info,  Node: Display of thinking and tool sections,  Next: Timestamps,  Prev: Directory configuration,  Up: User options
+File: agent-log.info,  Node: Display of thinking and tool sections,  Next: What you typed and what was inserted,  Prev: Directory configuration,  Up: User options
 
 3.3 Display of thinking and tool sections
 =========================================
@@ -371,14 +374,50 @@ tool-use and tool-result sections.  It also defaults to ‘collapsed’.
 only tool calls and thinking (no visible text) are hidden entirely,
 including their heading and separator.
 
+
+File: agent-log.info,  Node: What you typed and what was inserted,  Next: Timestamps,  Prev: Display of thinking and tool sections,  Up: User options
+
+3.4 What you typed and what was inserted
+========================================
+
+The records of a log do not show by their role who wrote a text: the
+instructions of a skill, a reminder or the summary made by compaction
+stand in the log as messages of the user.  The package asks
+‘agent-transcript’, which goes by the labels Claude Code and Codex put
+on each text, and by a list of known forms where a log has no labels.
+
+   Under a "User" heading stands only what someone submitted: prompts,
+among them those typed while the agent was working; slash commands, as
+typed; commands run with ‘!’; and ‘[image]’ for an image.
+
+   Everything else is a section of its own, which starts out collapsed
+whatever the two options above say, and which ‘TAB’ opens:
+
+   • ‘Inserted: ...’: text that the program wrote, with its source, for
+     example ‘Inserted: skill request-review’, ‘Inserted: compaction
+     summary’ or ‘Inserted: project instructions’.  Project instructions
+     are cut to ‘agent-log-max-tool-result-length’, since they are the
+     same file in every session of a project.
+   • ‘Message from ...’: a message from another session or agent.
+   • ‘Task from ...’: the name of a task that one Codex agent gave
+     another.  Codex encrypts most of these, so often only this line is
+     there.
+   • ‘Command output’: what a command run with ‘!’ printed.
+
+   The lines of these sections are quoted, so nothing in them is taken
+for a turn or for the end of the section.
+
+   Files rendered by an earlier version keep their old form until their
+session goes on, or until you press ‘g’ in them.
+
    You can toggle individual sections interactively using
 ‘agent-log-toggle-section’ (*note Section visibility: Section
 visibility.).
 
 
-File: agent-log.info,  Node: Timestamps,  Next: Tool output limits,  Prev: Display of thinking and tool sections,  Up: User options
+File: agent-log.info,  Node: Timestamps,  Next: Tool output limits,  Prev: What you typed and what was inserted,  Up: User options
 
-3.4 Timestamps
+3.5 Timestamps
 ==============
 
 The user option ‘agent-log-timestamp-format’ controls the format string
@@ -389,7 +428,7 @@ conventions of ‘format-time-string’.  The default value is ‘"%Y-%m-%d
 
 File: agent-log.info,  Node: Tool output limits,  Next: Session browser options,  Prev: Timestamps,  Up: User options
 
-3.5 Tool output limits
+3.6 Tool output limits
 ======================
 
 Tool calls can have very long inputs (entire file contents for Write,
@@ -411,7 +450,7 @@ large or buffers are slow to navigate.
 
 File: agent-log.info,  Node: Session browser options,  Next: Live updates,  Prev: Tool output limits,  Up: User options
 
-3.6 Session browser options
+3.7 Session browser options
 ===========================
 
 The user option ‘agent-log-group-by-project’ controls whether
@@ -471,7 +510,7 @@ default value is ‘50’.
 
 File: agent-log.info,  Node: Live updates,  Next: Summary generation (1),  Prev: Session browser options,  Up: User options
 
-3.7 Live updates
+3.8 Live updates
 ================
 
 The user option ‘agent-log-live-update’ controls whether the package
@@ -491,7 +530,7 @@ watching, or if you are on a system where ‘file-notify’ is not reliable
 
 File: agent-log.info,  Node: Summary generation (1),  Next: AI search options,  Prev: Live updates,  Up: User options
 
-3.8 Summary generation
+3.9 Summary generation
 ======================
 
 The summary feature generates concise descriptions of each session,
@@ -562,19 +601,20 @@ it uses ‘gptel-model’.
 
    The user option ‘agent-log-summary-max-content-length’ sets the
 maximum number of characters of conversation text sent to the LLM for
-summarization.  The package extracts the plain text of user and
-assistant messages (ignoring tool calls, thinking blocks, Claude
-local-command output, and injected system preambles) and stops
-collecting text once this limit is reached.  The default value is
-‘8000’.  Increase this for longer, more detailed summaries at the cost
-of higher token usage and more foreground parsing; decrease it if you
-want to minimize API costs and UI disruption.
+summarization.  The package takes what was said: prompts, slash
+commands, messages from other agents and replies, without tool calls,
+thinking blocks and inserted text (*note What you typed and what was
+inserted: What you typed and what was inserted.).  It stops collecting
+text once this limit is reached.  The default value is ‘8000’.  Increase
+this for longer, more detailed summaries at the cost of higher token
+usage and more foreground parsing; decrease it if you want to minimize
+API costs and UI disruption.
 
 
 File: agent-log.info,  Node: AI search options,  Prev: Summary generation (1),  Up: User options
 
-3.9 AI search options
-=====================
+3.10 AI search options
+======================
 
 The AI search feature (*note AI search: AI search.) uses two LLM calls:
 a scope-narrowing stage and a selection stage.  Each stage has its own
@@ -1685,8 +1725,8 @@ provides shared slots for the backend name, key symbol, root directory,
 and rendered directory.  Each backend extends this type via ‘:include’
 and implements a set of generic functions (‘cl-defgeneric’ /
 ‘cl-defmethod’) that handle backend-specific operations: session
-discovery, JSONL entry normalization, conversation filtering, tool input
-summarization, and session resumption.
+discovery, session metadata, tool input summarization, and session
+resumption.
 
    Backend files are loaded lazily.  When a backend is first accessed
 (e.g.  during ‘agent-log-browse-sessions’), the package calls ‘require’
@@ -1694,17 +1734,23 @@ on the backend's feature name and the backend registers a singleton
 instance in a global registry.  The registry maps backend key symbols to
 struct instances, so all dispatch goes through the struct's type.
 
-   The rendering pipeline, session browser, live update mechanism, AI
-summaries, and AI search all operate on a normalized intermediate
-representation.  Each backend's ‘agent-log--normalize-entries’ method
-converts its native JSONL format into canonical plists that the generic
-code expects.  Core functions such as ‘agent-log--render-to-file’ and
-‘agent-log--extract-conversation-text’ receive a backend instance and
-thread it through to generic dispatch points (conversation filtering,
-entry classification, tool summarization, text extraction).  The
-convenience function ‘agent-log--read-all-sessions’ returns merged
-sessions from all active backends, sorted most-recent-first; individual
-buffers store their backend in the buffer-local variable
+   Rendering, live updates and summaries work on turns.
+‘agent-log--turns’ makes them from the records of a log.  A turn has a
+role, a time, its place in the log, and a list of parts, such as a
+prompt, a reply, a tool call or an inserted text.  The generic function
+‘agent-log--parts’ returns the parts of a record; its default method
+asks ‘agent-transcript’, and a backend for another tool can have a
+method of its own.  ‘agent-log--join-turns’ lets a backend put records
+together into turns, as the one for Codex does.
+
+   What names and dates a session comes from a separate function,
+‘agent-log--metadata-records’.  It keeps rules of its own about which
+text counts, because the name of a rendered file depends on them, and a
+file whose name changes is moved.
+
+   The convenience function ‘agent-log--read-all-sessions’ returns
+merged sessions from all active backends, sorted most-recent-first;
+individual buffers store their backend in the buffer-local variable
 ‘agent-log--backend’, set when a session is opened.  This means the core
 of the package is backend-agnostic: adding a new backend requires only
 implementing the generic functions, with no changes to the core file.
@@ -1878,37 +1924,32 @@ File: agent-log.info,  Node: Rendering pipeline,  Next: Live update mechanism,  
 8.4 Rendering pipeline
 ======================
 
-The rendering pipeline operates in three stages: parse, normalize,
-filter.  First, the JSONL file is parsed into raw plists.  Then each
-backend's ‘agent-log--normalize-entries’ method converts the raw entries
-to a canonical format (for Claude Code this is a no-op since the native
-format is already canonical; for Codex it unwraps the envelope, converts
-content types, strips system XML, and merges consecutive entries of the
-same role into single turns).  Finally, the backend's
-‘agent-log--filter-conversation’ and ‘agent-log--conversation-entry-p’
-methods select ‘user’ and ‘assistant’ entries while excluding
-system-generated messages.  For Claude Code, system entries are those
-whose content starts with known XML tags such as
-‘<local-command-stdout>’ or ‘<command-name>’.  For Codex, system entries
-are those starting with ‘<environment_context>’, ‘<permissions>’,
-‘<turn_aborted>’, or ‘<collaboration_mode>’.
+Rendering has three stages.  First, ‘agent-log--read-log’ parses the
+JSONL file into records, each with its place in the file.  Then
+‘agent-log--turns’ makes turns of them.  For Claude Code every record
+that holds something said or done is a turn; for Codex, which writes a
+record for each item, those that follow one another with the same role
+are one turn.  Finally, ‘agent-log--render-entry’ renders each turn.
 
-   Filtered entries are rendered as Markdown with ‘##’ headings for
-conversation turns and ‘####’ headings for tool calls and thinking
-blocks.  User turns show any text content followed by tool results.
-Assistant turns show thinking blocks, text content, and tool-use
-summaries.
+   Turns are rendered as Markdown with ‘##’ headings for turns and
+‘####’ headings for sections: thinking, tool calls, tool results and
+inserted text.  A user turn shows what was typed first and its sections
+after that; one that has only sections gets no heading, and follows on
+from the turn before.  An assistant turn keeps the order of the log.  A
+reply that follows a section gets a new heading, so that it does not
+become part of the section (*note What you typed and what was inserted:
+What you typed and what was inserted.).
 
    The session header (the ‘# Session: ...’ line at the top of each
-rendered file) derives its project name from the ‘progress’ entry in the
-JSONL, which contains the working directory.  Not all sessions have a
-‘progress’ entry; when one is absent, the package falls back to the
-working directory, first timestamp and first user text found near the
-top of the transcript, and for whichever of those the transcript lacks,
-to ‘history.jsonl’, looked up by session ID.  The session date prefers
-the first conversation turn timestamp, falling back to the progress or
-session metadata timestamp when a log has been created but no user
-message has been recorded yet.
+rendered file) derives its project name from the ‘progress’ entry among
+the session's metadata records, which contains the working directory.
+Not all sessions have a ‘progress’ entry; when one is absent, the
+package falls back to the working directory, first timestamp and first
+user text found near the top of the transcript, and for whichever of
+those the transcript lacks, to ‘history.jsonl’, looked up by session ID.
+The session date prefers the first conversation turn timestamp, falling
+back to the progress or session metadata timestamp when a log has been
+created but no user message has been recorded yet.
 
 
 File: agent-log.info,  Node: Live update mechanism,  Prev: Rendering pipeline,  Up: How it works
@@ -2143,58 +2184,59 @@ File: agent-log.info,  Node: Variable index,  Prev: Function index,  Up: Indices
 
 Tag Table:
 Node: Top229
-Node: Overview1907
-Node: Installation7523
-Node: Manual installation7715
-Node: Installation with use-package8038
-Node: User options9260
-Node: Backend configuration9795
-Node: Directory configuration11140
-Node: Display of thinking and tool sections12571
-Node: Timestamps14366
-Node: Tool output limits14767
-Node: Session browser options15705
-Node: Live updates19220
-Node: Summary generation (1)20215
-Node: AI search options24528
-Node: Commands26844
-Node: Session browsing27171
-Node: Rendered directory34946
-Node: Sync and rendering35520
-Node: Navigation38352
-Node: Section visibility38920
-Node: Copying39792
-Node: Summary generation40270
-Node: Automatic sync and summarization on session end44278
-Node: Session rename50577
-Node: AI search52673
-Node: Session resumption56157
-Node: Agent integration58699
-Node: Secret redaction66813
-Node: Coverage67980
-Node: Integration69262
-Node: Commands (1)71133
-Node: User options (1)74925
-Node: agent-log-mode79261
-Node: agent-log-search-mode81328
-Node: Transient menu82190
-Node: How it works83802
-Node: Backend architecture84069
-Node: Data sources86097
-Node: Claude Code86371
-Node: Codex89269
-Node: Rendered directory structure92218
-Node: Rendering pipeline94644
-Node: Live update mechanism96755
-Node: Troubleshooting98316
-Node: No sessions found98545
-Node: Rendered files not updating99057
-Node: Live updates not working99643
-Node: Development100097
-Node: License100394
-Node: Indices100522
-Node: Function index100659
-Node: Variable index103223
+Node: Overview1948
+Node: Installation7631
+Node: Manual installation7823
+Node: Installation with use-package8146
+Node: User options9368
+Node: Backend configuration9944
+Node: Directory configuration11289
+Node: Display of thinking and tool sections12720
+Node: What you typed and what was inserted14402
+Node: Timestamps16359
+Node: Tool output limits16759
+Node: Session browser options17697
+Node: Live updates21212
+Node: Summary generation (1)22207
+Node: AI search options26591
+Node: Commands28909
+Node: Session browsing29236
+Node: Rendered directory37011
+Node: Sync and rendering37585
+Node: Navigation40417
+Node: Section visibility40985
+Node: Copying41857
+Node: Summary generation42335
+Node: Automatic sync and summarization on session end46343
+Node: Session rename52642
+Node: AI search54738
+Node: Session resumption58222
+Node: Agent integration60764
+Node: Secret redaction68878
+Node: Coverage70045
+Node: Integration71327
+Node: Commands (1)73198
+Node: User options (1)76990
+Node: agent-log-mode81326
+Node: agent-log-search-mode83393
+Node: Transient menu84255
+Node: How it works85867
+Node: Backend architecture86134
+Node: Data sources88356
+Node: Claude Code88630
+Node: Codex91528
+Node: Rendered directory structure94477
+Node: Rendering pipeline96903
+Node: Live update mechanism98755
+Node: Troubleshooting100316
+Node: No sessions found100545
+Node: Rendered files not updating101057
+Node: Live updates not working101643
+Node: Development102097
+Node: License102394
+Node: Indices102522
+Node: Function index102659
+Node: Variable index105223
 
 End Tag Table
 

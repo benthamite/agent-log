@@ -132,25 +132,33 @@ METADATA is a plist with at least :display, :timestamp, :project,
 (cl-defgeneric agent-log--find-session-file (backend session-id)
   "Return the JSONL file path for SESSION-ID under BACKEND, or nil.")
 
-(cl-defgeneric agent-log--normalize-entries (backend entries)
-  "Convert raw JSONL ENTRIES to the canonical plist format for BACKEND.
-Returns a list of normalized entries suitable for the rendering pipeline.")
+(cl-defgeneric agent-log--parts (backend record)
+  "Return what log RECORD of BACKEND holds, as a list of parts.
+`agent-transcript-parts' says what a part is."
+  (:method ((backend agent-log-backend) record)
+   (agent-transcript-parts (agent-log-backend-key backend) record)))
 
-(cl-defgeneric agent-log--filter-conversation (backend entries)
-  "Return only conversation entries from ENTRIES for BACKEND.")
+(cl-defgeneric agent-log--join-turns (backend turns)
+  "Return TURNS, one for each record of a log of BACKEND, as it shows them.
+A backend that writes one turn in many records puts them together here."
+  (:method ((_backend agent-log-backend) turns) turns))
 
-(cl-defgeneric agent-log--conversation-entry-p (backend entry)
-  "Return non-nil if ENTRY is a conversation turn for BACKEND.")
-
-(cl-defgeneric agent-log--system-entry-p (backend entry)
-  "Return non-nil if ENTRY is a system-generated message for BACKEND.")
+(cl-defgeneric agent-log--metadata-records (backend records)
+  "Return what RECORDS of a log of BACKEND say about the session as a whole.
+Each is a plist with `:type', \"progress\" when it says where the session
+ran, in `:cwd', and \"user\" or \"assistant\" when it is a message; and
+with `:timestamp'.  What counts as a message here can differ from what
+`agent-log--turns' shows.  The names of rendered files depend on it, and
+agent-log moves a file whose name changes, so do not bring the two in
+line.")
 
 (cl-defgeneric agent-log--extract-session-metadata (backend entries)
   "Extract session metadata from ENTRIES for BACKEND.
 Returns a plist with :project and :date.")
 
 (cl-defgeneric agent-log--first-user-text (backend entries)
-  "Return the text of the first user message in ENTRIES for BACKEND.")
+  "Return the text of the first user message in ENTRIES for BACKEND.
+ENTRIES are as `agent-log--metadata-records' returns them.")
 
 (cl-defgeneric agent-log--metadata-fallback-from-file (backend file)
   "Return fallback render metadata for FILE under BACKEND."
@@ -165,11 +173,10 @@ Use it to report a problem that leaves BACKEND's session list incomplete."
 (cl-defgeneric agent-log--summarize-tool-input-by-name (backend name input)
   "Return a one-line summary for tool NAME with INPUT plist for BACKEND.")
 
-(cl-defgeneric agent-log--extract-message-text (backend content)
-  "Extract plain text from message CONTENT for BACKEND.")
-
 (cl-defgeneric agent-log--summary-line-candidate-p (backend line)
-  "Return non-nil if LINE may contain summary-relevant text for BACKEND."
+  "Return non-nil if LINE, the start of a log line, may hold something said.
+BACKEND tells by the type of the record only, since what was said can
+quote anything."
   (:method ((_backend agent-log-backend) _line) t))
 
 (cl-defgeneric agent-log--active-session-ids (backend &optional sessions)
@@ -881,7 +888,7 @@ a project, then for a session within that project."
   (let* ((file (expand-file-name file))
          (backend (agent-log--backend-for-file file))
          (session-id (agent-log--session-id-from-file backend file))
-         (entries (agent-log--parse-and-normalize file backend))
+         (entries (agent-log--read-metadata-records file backend))
          (progress (agent-log--find-progress-entry entries))
          (ts-iso (agent-log--find-session-timestamp entries))
          (epoch-ms (when (stringp ts-iso)
@@ -920,15 +927,16 @@ has no first user text, parse the whole file."
   (let ((size (file-attribute-size (file-attributes file))))
     (or (when (and size (> size agent-log--metadata-head-bytes))
           (let* ((backend (or backend (agent-log--default-backend)))
-                 (entries (agent-log--normalize
-                           (plist-get (agent-transcript-read
-                                       file #'list
-                                       :before agent-log--metadata-head-bytes)
-                                      :items)
-                           backend)))
+                 (head (plist-get (agent-transcript-read
+                                   file #'list
+                                   :before agent-log--metadata-head-bytes)
+                                  :items))
+                 (entries (if backend
+                              (agent-log--metadata-records backend head)
+                            head)))
             (when (and backend (agent-log--first-user-text backend entries))
               entries)))
-        (agent-log--parse-and-normalize file backend))))
+        (agent-log--read-metadata-records file backend))))
 
 (defun agent-log--metadata-from-entries (file backend entries)
   "Return render metadata for FILE and BACKEND from parsed ENTRIES."
@@ -1977,7 +1985,8 @@ Return a plist as `agent-log--render-fields' does."
          (backend (or (plist-get metadata :backend)
                       (agent-log--default-backend)))
          (log (agent-log--read-log jsonl-file))
-         (entries (agent-log--normalize (car log) backend))
+         (entries (agent-log--metadata-records backend (car log)))
+         (turns (agent-log--turns (car log) backend))
          (parsed-metadata (agent-log--merge-render-metadata
                            (agent-log--metadata-from-entries
                             jsonl-file backend entries)
@@ -2012,17 +2021,17 @@ Return a plist as `agent-log--render-fields' does."
       (when-let* ((summary
                    (agent-log--rendered-summary-text session-id index)))
         (insert summary))
-      (insert (agent-log--render-entries entries backend)))
+      (insert (agent-log--render-turns turns backend)))
     (list :file rendered-path
           :jsonl-size (cdr log)
           ;; Until there is a message, the header and the name of the file
           ;; depend on what comes next.
           :jsonl-turn (and (agent-log--find-first-message entries)
-                           (agent-log--last-turn-start entries)))))
+                           (agent-log--last-turn-start turns)))))
 
-(defun agent-log--last-turn-start (entries)
-  "Return the offset where the last of normalized ENTRIES starts in its log."
-  (plist-get (car (last entries)) :log-start))
+(defun agent-log--last-turn-start (turns)
+  "Return the offset in their log where the last of TURNS starts, or nil."
+  (plist-get (car (last turns)) :log-start))
 
 (defun agent-log--rendered-summary-text (session-id &optional index)
   "Return rendered summary Markdown for SESSION-ID, or nil.
@@ -2651,19 +2660,15 @@ does.  Lines that are not JSON objects are skipped."
                :start start)))
     (cons (nreverse records) end)))
 
-(defun agent-log--parse-and-normalize (file &optional backend)
-  "Return the records of log FILE as BACKEND normalizes them.
-When BACKEND is nil, use `agent-log--default-backend'."
-  (agent-log--normalize (car (agent-log--read-log file))
-                        (or backend (agent-log--default-backend))))
-
-(defun agent-log--normalize (records backend)
-  "Return RECORDS in the canonical agent-log format.
-BACKEND converts them, as it does Codex envelopes to flat entries.  When
-it is nil, return them as they are."
-  (if backend
-      (agent-log--normalize-entries backend records)
-    records))
+(defun agent-log--read-metadata-records (file &optional backend)
+  "Return what log FILE says about its session, for BACKEND.
+When BACKEND is nil, use `agent-log--default-backend'.  The result is as
+`agent-log--metadata-records' returns it."
+  (let ((records (car (agent-log--read-log file)))
+        (backend (or backend (agent-log--default-backend))))
+    (if backend
+        (agent-log--metadata-records backend records)
+      records)))
 
 ;;;;; Entry helpers
 
@@ -2687,34 +2692,53 @@ turns yet."
       (when-let* ((progress (agent-log--find-progress-entry entries)))
         (plist-get progress :timestamp))))
 
+;;;;; Turns
+
+(defun agent-log--turns (records backend)
+  "Return the turns of the conversation in RECORDS of a log of BACKEND.
+A turn is a plist with `:role', \"user\" or \"assistant\"; `:parts', what
+was said and done in it, as `agent-log--parts' returns that;
+`:timestamp'; and `:log-start', the offset in the log where it starts."
+  (agent-log--join-turns
+   backend
+   (delq nil (mapcar (lambda (record) (agent-log--turn record backend))
+                     records))))
+
+(defun agent-log--turn (record backend)
+  "Return the turn that RECORD of BACKEND makes by itself, or nil if none."
+  (when-let* ((parts (seq-remove #'agent-log--empty-thinking-p
+                                 (agent-log--parts backend record))))
+    (list :role (if (seq-some #'agent-log--assistant-part-p parts)
+                    "assistant"
+                  "user")
+          :parts parts
+          :timestamp (plist-get record :timestamp)
+          :log-start (plist-get record :log-start))))
+
+(defun agent-log--empty-thinking-p (part)
+  "Return non-nil if PART is reasoning whose text the log does not have."
+  (and (eq (plist-get part :kind) 'thinking)
+       (string-blank-p (plist-get part :text))))
+
+(defun agent-log--assistant-part-p (part)
+  "Return non-nil if PART comes from the model."
+  (memq (plist-get part :kind) '(reply thinking tool-call)))
+
 ;;;;; Rendering
 
-(defun agent-log--render-entries (entries backend)
-  "Return the Markdown for the conversation turns among ENTRIES.
-ENTRIES are normalized, and BACKEND is the one they come from, or nil."
-  (mapconcat (lambda (entry) (agent-log--render-entry entry backend))
-             (if backend
-                 (agent-log--filter-conversation backend entries)
-               entries)
-             ""))
+(defun agent-log--render-turns (turns backend)
+  "Return the Markdown for TURNS of a log of BACKEND."
+  (mapconcat (lambda (turn) (agent-log--render-entry turn backend)) turns ""))
 
-(defun agent-log--render-entry (entry &optional backend)
-  "Render a single conversation ENTRY to a Markdown string.
-BACKEND is passed through to tool-use rendering for dispatch."
-  (let ((message (plist-get entry :message)))
-    (if (not message)
-        ""
-      (let* ((timestamp (plist-get entry :timestamp))
-             (role (plist-get message :role))
-             (content (plist-get message :content))
-             (time-str (agent-log--format-iso-timestamp timestamp)))
-        (agent-log--scrub-nul-chars
-         (cond
-          ((equal role "user")
-           (agent-log--render-user-turn content time-str))
-          ((equal role "assistant")
-           (agent-log--render-assistant-turn content time-str backend))
-          (t "")))))))
+(defun agent-log--render-entry (turn backend)
+  "Return the Markdown for TURN of a log of BACKEND.
+Everything rendered passes through here, and so through the advice that
+redacts secrets."
+  (let ((parts (plist-get turn :parts)))
+    (agent-log--scrub-nul-chars
+     (if (equal (plist-get turn :role) "user")
+         (agent-log--render-user-turn parts backend)
+       (agent-log--render-assistant-turn parts backend)))))
 
 (defun agent-log--scrub-nul-chars (text)
   "Return TEXT with NUL characters replaced by the ␀ symbol.
@@ -2724,96 +2748,108 @@ turning every non-ASCII character into raw bytes."
       (string-replace "\0" "␀" text)
     text))
 
-(defun agent-log--render-user-turn (content time-str)
-  "Render a user turn with CONTENT and TIME-STR.
-If CONTENT contains only tool results and no user text, render
-them without a User heading."
-  (if (stringp content)
-      (format "---\n\n## User — %s\n\n%s\n\n" time-str content)
-    (let ((text-parts (agent-log--collect-user-text content))
-          (tool-parts (agent-log--collect-tool-results content)))
-      (cond
-       (text-parts
-        (concat (format "---\n\n## User — %s\n\n" time-str)
-                (string-join text-parts)
-                (string-join tool-parts)))
-       (tool-parts
-        (string-join tool-parts))
-       (t "")))))
+(defun agent-log--render-user-turn (parts backend)
+  "Render PARTS of a user turn in a log of BACKEND.
+What someone said comes first, under a heading, and then the sections.
+Sections with nothing said have no heading, and so follow on from the
+turn before."
+  (let ((said (seq-filter #'agent-log--user-said-p parts))
+        (sections (seq-remove #'agent-log--user-said-p parts)))
+    (concat (when said
+              (agent-log--render-turn-heading "User" (car said)))
+            (mapconcat (lambda (part) (agent-log--render-part part backend))
+                       (append said sections)
+                       ""))))
 
-(defun agent-log--collect-user-text (content)
-  "Collect non-empty text parts from user CONTENT array.
-Returns a list of formatted strings, or nil if there is no text."
-  (let (parts)
-    (dolist (item content)
-      (when (equal (plist-get item :type) "text")
-        (let ((text (plist-get item :text)))
-          (when (and text (not (string-empty-p (string-trim text))))
-            (push (format "%s\n\n" text) parts)))))
-    (nreverse parts)))
+(defun agent-log--user-said-p (part)
+  "Return non-nil if PART of a user turn is what someone typed or submitted."
+  (memq (plist-get part :kind) '(prompt command shell)))
 
-(defun agent-log--collect-tool-results (content)
-  "Collect tool result parts from user CONTENT array.
-Returns a list of formatted strings, or nil if there are none."
-  (let (parts)
-    (dolist (item content)
-      (when (equal (plist-get item :type) "tool_result")
-        (push (agent-log--render-tool-result item) parts)))
-    (nreverse parts)))
+(defun agent-log--render-assistant-turn (parts backend)
+  "Render PARTS of an assistant turn in a log of BACKEND.
+A reply that comes after a section gets a heading of its own.  Without
+one it would belong to that section, and be hidden with it."
+  (cl-loop for previous = nil then kind
+           for part in parts
+           for kind = (plist-get part :kind)
+           when (or (null previous)
+                    (and (eq kind 'reply) (not (eq previous 'reply))))
+           concat (agent-log--render-turn-heading "Assistant" part)
+           concat (agent-log--render-part part backend)))
 
-(defun agent-log--render-assistant-turn (content time-str &optional backend)
-  "Render an assistant turn with CONTENT and TIME-STR.
-BACKEND is passed through for tool-use dispatch.
-Returns an empty string if CONTENT produces no visible output."
-  (let ((body (agent-log--render-assistant-body content backend)))
-    (if (string-empty-p body)
-        ""
-      (concat (format "---\n\n## Assistant — %s\n\n" time-str) body))))
+(defun agent-log--render-turn-heading (speaker part)
+  "Render the heading for a turn of SPEAKER that starts with PART."
+  (format "---\n\n## %s — %s\n\n"
+          speaker
+          (agent-log--format-iso-timestamp (plist-get part :time))))
 
-(defun agent-log--render-assistant-body (content &optional backend)
-  "Render the body of an assistant turn from CONTENT items.
-BACKEND is passed through for tool-use dispatch."
-  (let ((parts '()))
-    (when (listp content)
-      (dolist (item content)
-        (let ((item-type (plist-get item :type)))
-          (cond
-           ((equal item-type "thinking")
-            (push (agent-log--render-thinking item) parts))
-           ((equal item-type "text")
-            (let ((text (plist-get item :text)))
-              (when (and text (not (string-empty-p (string-trim text))))
-                (push (format "%s\n\n" text) parts))))
-           ((equal item-type "tool_use")
-            (push (agent-log--render-tool-use item backend) parts))))))
-    (apply #'concat (nreverse parts))))
+(defun agent-log--render-part (part backend)
+  "Render PART of a turn in a log of BACKEND."
+  (let ((text (plist-get part :text)))
+    (pcase (plist-get part :kind)
+      ((or 'prompt 'command 'reply) (format "%s\n\n" text))
+      ('shell (format "! %s\n\n" text))
+      ('thinking (agent-log--render-thinking text))
+      ('tool-call (agent-log--render-tool-use part backend))
+      ('tool-result
+       (agent-log--render-output
+        "Tool result"
+        (agent-log--extract-tool-result-text (plist-get part :content))))
+      ('shell-output (agent-log--render-output "Command output" text))
+      ('peer (agent-log--render-peer part))
+      ('inserted (agent-log--render-inserted part)))))
 
-(defun agent-log--render-thinking (item)
-  "Render a thinking ITEM.
-Returns an empty string when the thinking text is empty, which
-happens when Claude Code redacts thinking content from the JSONL."
-  (let ((text (or (plist-get item :thinking) "")))
-    (if (string-empty-p (string-trim text))
-        ""
-      (let* ((truncated (agent-log--truncate-string text agent-log-max-tool-result-length))
-             (clean (replace-regexp-in-string "\n\n+" "\n" truncated)))
-        (format "#### Thinking\n\n%s\n\n" clean)))))
+(defun agent-log--render-thinking (text)
+  "Render TEXT of the model's reasoning."
+  (let ((truncated (agent-log--truncate-string
+                    text agent-log-max-tool-result-length)))
+    (format "#### Thinking\n\n%s\n\n"
+            (replace-regexp-in-string "\n\n+" "\n" truncated))))
 
-(defun agent-log--render-tool-use (item &optional backend)
-  "Render a tool_use ITEM with a smart summary of its input.
-BACKEND is used for backend-specific tool summarization."
-  (let* ((name (plist-get item :name))
-         (input (plist-get item :input))
-         (summary (agent-log--summarize-tool-input name input backend)))
+(defun agent-log--render-tool-use (part backend)
+  "Render tool call PART with a summary of its input, as BACKEND makes it."
+  (let* ((name (plist-get part :name))
+         (summary (agent-log--summarize-tool-input
+                   name (plist-get part :input) backend)))
     (format "#### Tool: %s\n\n%s\n\n" name summary)))
 
-(defun agent-log--render-tool-result (item)
-  "Render a tool_result ITEM."
-  (let* ((content (plist-get item :content))
-         (text (agent-log--extract-tool-result-text content))
-         (truncated (agent-log--truncate-string text agent-log-max-tool-result-length)))
-    (format "#### Tool result\n\n> %s\n\n"
-            (string-replace "\n" "\n> " truncated))))
+(defun agent-log--render-output (heading text)
+  "Render TEXT that a program printed as a section with HEADING."
+  (agent-log--render-quoted
+   heading
+   (agent-log--truncate-string text agent-log-max-tool-result-length)))
+
+(defun agent-log--render-peer (part)
+  "Render PART, a message from another session or agent, as a section.
+The body of one is often encrypted, and then only the heading is left."
+  (let ((sender (or (plist-get part :sender) "another session"))
+        (task (plist-get part :task))
+        (text (plist-get part :text)))
+    (agent-log--render-quoted
+     (if task
+         (format "Task from %s: %s" sender task)
+       (format "Message from %s" sender))
+     (and (not (string-blank-p text)) text))))
+
+(defun agent-log--render-inserted (part)
+  "Render PART, text that the program wrote, as a section named for its source.
+Project instructions are cut as output is, since they are a file that is
+the same in every session of the project."
+  (let* ((source (plist-get part :source))
+         (heading (string-join
+                   (delq nil (list "Inserted:" source (plist-get part :name)))
+                   " "))
+         (text (plist-get part :text)))
+    (if (equal source "project instructions")
+        (agent-log--render-output heading text)
+      (agent-log--render-quoted heading text))))
+
+(defun agent-log--render-quoted (heading text)
+  "Render a section with HEADING that quotes TEXT, or HEADING alone if nil.
+Quoting keeps a heading or a rule in TEXT from ending the section."
+  (concat "#### " (agent-log--normalize-whitespace heading) "\n\n"
+          (when text
+            (concat "> " (string-replace "\n" "\n> " text) "\n\n"))))
 
 (defun agent-log--extract-tool-result-text (content)
   "Extract text from tool result CONTENT, which may be a string or list."
@@ -2822,7 +2858,7 @@ BACKEND is used for backend-specific tool summarization."
    ((listp content)
     (mapconcat
      (lambda (item)
-       (if (equal (plist-get item :type) "text")
+       (if (member (plist-get item :type) '("text" "input_text"))
            (plist-get item :text)
          ""))
      content
@@ -3038,17 +3074,17 @@ rendered file is not as the last update left it."
                (shown (seq-take-while
                        (lambda (record) (< (plist-get record :log-start) end))
                        records))
-               (entries (agent-log--normalize records backend)))
+               (turns (agent-log--turns records backend)))
     (when (and shown
                (= (plist-get (car shown) :log-start) agent-log--turn-offset)
                ;; The last record may have got its newline only now.
                (<= (plist-get (car (last shown)) :log-end) (1+ end))
                (agent-log--replace-tail
-                (agent-log--render-entries
-                 (agent-log--normalize shown backend) backend)
-                (agent-log--render-entries entries backend)))
+                (agent-log--render-turns
+                 (agent-log--turns shown backend) backend)
+                (agent-log--render-turns turns backend)))
       (setq agent-log--file-offset new-end
-            agent-log--turn-offset (agent-log--last-turn-start entries))
+            agent-log--turn-offset (agent-log--last-turn-start turns))
       t)))
 
 (defun agent-log--replace-tail (old new)
@@ -3229,6 +3265,11 @@ Returns the position, or nil."
       (outline-flag-region (point-min) (point-max) nil))
     (agent-log--remove-section-overlays)))
 
+(defconst agent-log--quoted-section-regexp
+  (rx bol "#### " (or (seq "Command output" eol) "Inserted: "
+                      "Message from " "Task from "))
+  "Regexp matching the heading of a section that is always collapsed.")
+
 (defun agent-log--apply-configured-visibility (&optional start end)
   "Apply thinking and tool visibility per user configuration.
 When START and END are given, restrict to that region."
@@ -3237,7 +3278,9 @@ When START and END are given, restrict to that region."
     ('hidden (agent-log--apply-section-visibility "^#### Thinking$" 'hide start end)))
   (pcase agent-log-show-tools
     ('collapsed (agent-log--apply-section-visibility "^#### Tool" 'collapse start end))
-    ('hidden (agent-log--apply-section-visibility "^#### Tool" 'hide start end))))
+    ('hidden (agent-log--apply-section-visibility "^#### Tool" 'hide start end)))
+  (agent-log--apply-section-visibility
+   agent-log--quoted-section-regexp 'collapse start end))
 
 (defun agent-log--collapse-as-configured ()
   "Collapse or hide sections per user configuration."
@@ -3283,7 +3326,9 @@ search to that region."
              (inv-spec (if (eq action 'collapse)
                            'agent-log-collapsed
                          'agent-log-hidden)))
-        (when (< ov-start section-end)
+        ;; Do not mark a heading with nothing below it as collapsed.
+        (when (string-match-p "[^ \t\n]" (buffer-substring-no-properties
+                                         ov-start section-end))
           (let ((ov (make-overlay ov-start section-end nil t)))
             (overlay-put ov 'invisible inv-spec)
             (overlay-put ov 'agent-log-section t)))
@@ -3439,27 +3484,6 @@ inferring the backend from the model when needed."
                    (t gptel-backend))))
     (cons backend model)))
 
-(defun agent-log--extract-conversation-text (entries &optional backend)
-  "Extract a condensed text representation of ENTRIES for summarization.
-BACKEND is used for filtering and text extraction.
-Returns a string with user and assistant messages limited to
-`agent-log-summary-max-content-length'."
-  (agent-log--limit-summary-text
-   (agent-log--conversation-text entries backend)))
-
-(defun agent-log--conversation-text (entries &optional backend)
-  "Extract the full user and assistant text from ENTRIES.
-BACKEND is used for filtering and text extraction."
-  (let* ((backend (or backend (agent-log--default-backend)))
-         (conversation (if backend
-                           (agent-log--filter-conversation backend entries)
-                         entries))
-         (parts '()))
-    (dolist (entry conversation)
-      (when-let* ((text (agent-log--conversation-entry-text entry backend)))
-        (push text parts)))
-    (string-join (nreverse parts))))
-
 (defun agent-log--conversation-text-from-file (file backend)
   "Extract bounded summary text from JSONL FILE using BACKEND.
 Only summary-relevant lines are parsed, and extraction stops once
@@ -3474,61 +3498,56 @@ fingerprints so resumed work appended to a long session is detected."
   (agent-log--conversation-text-from-file-1 file backend nil))
 
 (defun agent-log--conversation-text-from-file-1 (file backend bounded)
-  "Extract summary-relevant conversation text from JSONL FILE.
-When BOUNDED is non-nil, stop after collecting enough text for the
+  "Return what was said in log FILE of BACKEND, or \"\" if nothing was.
+A log that has only slash commands in it counts as one where nothing
+was.  When BOUNDED is non-nil, stop after collecting enough text for the
 summary prompt."
   (let ((backend (or backend (agent-log--default-backend)))
-        (parts nil)
-        (length 0))
+        (texts nil)
+        (length 0)
+        (conversation nil))
     (agent-transcript-map-lines
      file
      (lambda (line &rest _)
-       (when-let* ((text-pair
-                    (agent-log--summary-text-from-line line backend)))
-         (push (car text-pair) parts)
-         (cl-incf length (cdr text-pair))))
+       (when-let* ((turn (agent-log--turn-from-line line backend))
+                   (text (agent-log--turn-text turn)))
+         (push text texts)
+         (cl-incf length (length text))
+         (unless (agent-log--only-commands-p turn)
+           (setq conversation t))))
      :continue-p (and bounded
                       (lambda ()
                         (< length agent-log-summary-max-content-length))))
-    (let ((text (string-join (nreverse parts))))
+    (let ((text (if conversation (string-join (nreverse texts)) "")))
       (if bounded
           (agent-log--limit-summary-text text)
         text))))
 
-(defun agent-log--summary-text-from-line (line backend)
-  "Return (TEXT . LENGTH) extracted from JSONL LINE and BACKEND."
-  (let ((prefix (substring line 0 (min (length line) 2048))))
-    (when (and (not (string-empty-p line))
-               (or (null backend)
-                   (agent-log--summary-line-candidate-p backend prefix)))
-      (when-let* ((entry (agent-transcript-parse-line line)))
-        (agent-log--summary-text-from-entry entry backend)))))
+(defun agent-log--turn-from-line (line backend)
+  "Return the turn in LINE of a log of BACKEND, or nil if it has none.
+Parse LINE only if its start says that something may be said in it."
+  (when (agent-log--summary-line-candidate-p
+         backend (substring line 0 (min (length line) 2048)))
+    (when-let* ((record (agent-transcript-parse-line line)))
+      (agent-log--turn record backend))))
 
-(defun agent-log--summary-text-from-entry (entry backend)
-  "Return (TEXT . LENGTH) extracted from summary ENTRY and BACKEND."
-  (let ((parts nil)
-        (length 0))
-    (dolist (normalized (agent-log--normalize (list entry) backend))
-      (when-let* (((or (null backend)
-                       (agent-log--conversation-entry-p backend normalized)))
-                  (text (agent-log--conversation-entry-text
-                         normalized backend)))
-        (push text parts)
-        (cl-incf length (length text))))
-    (when parts
-      (cons (string-join (nreverse parts)) length))))
+(defun agent-log--turn-text (turn)
+  "Return what was said in TURN, for a summary, or nil if nothing was.
+Reasoning, tools and what the program inserted are left out."
+  (when-let* ((texts (cl-loop for part in (plist-get turn :parts)
+                              for text = (plist-get part :text)
+                              when (and (memq (plist-get part :kind)
+                                              '(prompt command peer reply))
+                                        (not (string-blank-p text)))
+                              collect text)))
+    (format "%s: %s\n\n"
+            (if (equal (plist-get turn :role) "user") "User" "Assistant")
+            (string-join texts "\n"))))
 
-(defun agent-log--conversation-entry-text (entry backend)
-  "Return the summary text for ENTRY using BACKEND."
-  (let* ((message (plist-get entry :message))
-         (role (plist-get message :role))
-         (content (plist-get message :content))
-         (text (if backend
-                   (agent-log--extract-message-text backend content)
-                 "")))
-    (when (and text (not (string-empty-p (string-trim text))))
-      (concat (if (equal role "user") "User: " "Assistant: ")
-              text "\n\n"))))
+(defun agent-log--only-commands-p (turn)
+  "Return non-nil if all that was said in TURN is slash commands."
+  (cl-loop for part in (plist-get turn :parts)
+           never (memq (plist-get part :kind) '(prompt peer reply))))
 
 (defun agent-log--limit-summary-text (text)
   "Limit TEXT to `agent-log-summary-max-content-length'.
@@ -3691,40 +3710,11 @@ be refreshed without another LLM request."
              (agent-log--legacy-summary-entry-p entry)))))
 
 (defun agent-log--summary-current-text (metadata entry)
-  "Return current conversation text for ENTRY, or nil when it changed."
-  (or (agent-log--summary-current-text-fast metadata entry)
-      (agent-log--summary-current-text-full metadata entry)))
-
-(defun agent-log--legacy-summary-current-text (metadata entry)
-  "Return current conversation text for legacy ENTRY, or nil."
-  (agent-log--summary-current-text metadata entry))
-
-(defun agent-log--legacy-summary-current-text-fast (metadata entry)
-  "Return fast-extracted current text for legacy ENTRY, or nil."
-  (agent-log--summary-current-text-fast metadata entry))
-
-(defun agent-log--summary-current-text-fast (metadata entry)
-  "Return fast-extracted current text for ENTRY, or nil."
+  "Return the text of the session METADATA describes, if ENTRY has its hash.
+Return nil when it has changed since, or cannot be read."
   (condition-case nil
-      (let* ((backend (plist-get metadata :backend))
-             (file (plist-get metadata :file))
-             (text (agent-log--conversation-text-from-file-full
-                    file backend)))
-        (and (agent-log--summary-text-current-p entry text)
-             text))
-    (error nil)))
-
-(defun agent-log--legacy-summary-current-text-full (metadata entry)
-  "Return full-parser current text for legacy ENTRY, or nil."
-  (agent-log--summary-current-text-full metadata entry))
-
-(defun agent-log--summary-current-text-full (metadata entry)
-  "Return full-parser current text for ENTRY, or nil."
-  (condition-case nil
-      (let* ((backend (plist-get metadata :backend))
-             (file (plist-get metadata :file))
-             (entries (agent-log--parse-and-normalize file backend))
-             (text (agent-log--conversation-text entries backend)))
+      (let ((text (agent-log--conversation-text-from-file-full
+                   (plist-get metadata :file) (plist-get metadata :backend))))
         (and (agent-log--summary-text-current-p entry text)
              text))
     (error nil)))
@@ -5769,7 +5759,7 @@ dollar cost of the scope request."
         agent-log--session-project)
     (agent-log--extract-session-metadata
      backend
-     (agent-log--parse-and-normalize source backend))
+     (agent-log--read-metadata-records source backend))
     (when (and agent-log--session-project
                (not (string-empty-p agent-log--session-project))
                (file-directory-p agent-log--session-project))

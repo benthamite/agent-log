@@ -65,7 +65,9 @@
           "task-notification"
           "teammate-message")
       (or ">" " "))
-  "Regexp matching system-generated XML tags in Claude Code user entries.")
+  "Regexp matching text that does not name a session.
+This is not the list of what Claude Code inserts, which the package
+agent-transcript has.  See `agent-log--metadata-records'.")
 
 ;;;;; Generic method implementations
 
@@ -463,8 +465,7 @@ in the first few, and only those that may hold a wanted field are parsed."
                 (unless prompt-seen
                   (setq prompt-seen t first-prompt prompt))
                 (setq timestamp (or timestamp (plist-get entry :timestamp)))
-                (unless (agent-log--system-entry-p
-                         agent-log-claude--instance entry)
+                (unless (agent-log-claude--system-entry-p entry)
                   (setq text (or text prompt)))))))))
     (list :cwd cwd
           :timestamp (agent-log-claude--timestamp-ms
@@ -501,10 +502,18 @@ in the first few, and only those that may hold a wanted field are parsed."
 
 (defun agent-log-claude--entry-text (entry)
   "Return the text of user ENTRY, or nil if it has none."
-  (agent-log-claude--non-empty
-   (agent-log--extract-message-text
-    agent-log-claude--instance
-    (plist-get (plist-get entry :message) :content))))
+  (let ((content (plist-get (plist-get entry :message) :content)))
+    (agent-log-claude--non-empty
+     (cond ((stringp content) content)
+           ((listp content)
+            (string-join
+             (cl-loop for item in content
+                      for text = (plist-get item :text)
+                      when (and (equal (plist-get item :type) "text")
+                                text
+                                (not (string-empty-p (string-trim text))))
+                      collect text)
+             "\n"))))))
 
 (defun agent-log-claude--loop-session-p (fields)
   "Return non-nil if head FIELDS show a session that /loop started."
@@ -645,31 +654,11 @@ probing per session."
               (when (file-exists-p file)
                 (cl-return file)))))))))
 
-;;;;;; Entry normalization and filtering
-
-(cl-defmethod agent-log--normalize-entries ((_backend agent-log-claude) entries)
-  "Claude Code entries are already in canonical format."
-  entries)
-
-(cl-defmethod agent-log--filter-conversation ((backend agent-log-claude) entries)
-  "Filter ENTRIES to user and assistant messages, excluding system entries."
-  (seq-filter (lambda (entry) (agent-log--conversation-entry-p backend entry)) entries))
-
-(cl-defmethod agent-log--conversation-entry-p ((backend agent-log-claude) entry)
-  "Return non-nil if ENTRY is a genuine conversation message."
-  (let ((type (plist-get entry :type)))
-    (and (member type '("user" "assistant"))
-         (not (agent-log--system-entry-p backend entry)))))
-
-(cl-defmethod agent-log--system-entry-p ((_backend agent-log-claude) entry)
-  "Return non-nil if ENTRY is a system-generated message.
-These are user-role entries whose string content starts with a
-known system XML tag."
-  (let* ((content (plist-get (plist-get entry :message) :content)))
-    (and (stringp content)
-         (string-match-p agent-log-claude--system-tag-regexp content))))
-
 ;;;;;; Metadata extraction
+
+(cl-defmethod agent-log--metadata-records ((_backend agent-log-claude) records)
+  "Return RECORDS, which have the fields that are wanted as they are."
+  records)
 
 (cl-defmethod agent-log--extract-session-metadata ((_backend agent-log-claude) entries)
   "Extract project and date from ENTRIES into buffer-local variables."
@@ -681,12 +670,12 @@ known system XML tag."
               ((not (string-empty-p cwd))))
     (setq agent-log--session-project cwd)))
 
-(cl-defmethod agent-log--first-user-text ((backend agent-log-claude) entries)
+(cl-defmethod agent-log--first-user-text ((_backend agent-log-claude) entries)
   "Return the text of the first user message in ENTRIES."
   (when-let* ((first-user (seq-find
                            (lambda (e)
                              (and (equal (plist-get e :type) "user")
-                                  (not (agent-log--system-entry-p backend e))))
+                                  (not (agent-log-claude--system-entry-p e))))
                            entries))
               (message (plist-get first-user :message))
               (content (plist-get message :content)))
@@ -699,6 +688,12 @@ known system XML tag."
                               content)))
         (plist-get text-item :text)))
      (t nil))))
+
+(defun agent-log-claude--system-entry-p (entry)
+  "Return non-nil if the text of user ENTRY does not name a session."
+  (let ((content (plist-get (plist-get entry :message) :content)))
+    (and (stringp content)
+         (string-match-p agent-log-claude--system-tag-regexp content))))
 
 (cl-defmethod agent-log--metadata-fallback-from-file
   ((backend agent-log-claude) file)
@@ -776,27 +771,15 @@ The history is consulted only for what the transcript does not record."
         (format "> %s" desc)
       (format "> **%s**: %s" type desc))))
 
-;;;;;; Message text extraction
-
-(cl-defmethod agent-log--extract-message-text ((_backend agent-log-claude) content)
-  "Extract plain text from message CONTENT.
-Tool-use and thinking blocks are ignored."
-  (cond
-   ((stringp content) content)
-   ((listp content)
-    (let ((texts '()))
-      (dolist (item content)
-        (when (equal (plist-get item :type) "text")
-          (let ((text (plist-get item :text)))
-            (when (and text (not (string-empty-p (string-trim text))))
-              (push text texts)))))
-      (string-join (nreverse texts) "\n")))
-   (t "")))
+;;;;;; Summaries
 
 (cl-defmethod agent-log--summary-line-candidate-p ((_backend agent-log-claude) line)
-  "Return non-nil if LINE may contain Claude summary text."
+  "Return non-nil if LINE, the start of a log line, may hold something said.
+A prompt typed while Claude works is in a record whose type comes after
+it, but which starts with `queued_command'."
   (string-match-p
-   "\"type\"[[:space:]]*:[[:space:]]*\"\\(?:user\\|assistant\\)\""
+   (rx "\"" (or "type" "subtype") "\"" (* space) ":" (* space)
+       "\"" (or "user" "assistant" "queued_command" "local_command") "\"")
    line))
 
 ;;;;;; Active sessions

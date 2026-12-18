@@ -55,6 +55,7 @@ User options
 * Backend configuration::
 * Directory configuration::
 * Display of thinking and tool sections::
+* What you typed and what was inserted::
 * Timestamps::
 * Tool output limits::
 * Session browser options::
@@ -125,7 +126,7 @@ AI coding agents such as @uref{https://docs.anthropic.com/en/docs/claude-code, C
 
 What counts as a session is not Agent Log's decision.  Each backend reports the conversations its own tool offers when you run its resume command@comma{} and Agent Log lists those@comma{} with the one exception for Claude Code described under @ref{Claude Code, , Claude Code data sources}.  Codex is asked directly@comma{} over app-server @samp{thread/list}; Claude Code has no such interface@comma{} so Agent Log lists its project transcript directories and applies the filters of @samp{claude --resume} (see @ref{Claude Code, , Claude Code data sources}).  This matters because both tools write transcript files that are not conversations: Codex writes a separate rollout file for every subagent@comma{} permission guardian@comma{} and non-interactive execution thread@comma{} each inheriting the parent's working directory@comma{} and Claude Code writes subagent transcripts under a @samp{subagents/} subdirectory and one transcript for every Agent SDK run.  Because neither tool lists those in its own resume picker@comma{} they never reach Agent Log.
 
-The package supports multiple backends through a generic interface based on @code{cl-defstruct} and @code{cl-defmethod}.  Each backend knows how to discover sessions@comma{} parse its tool's JSONL format@comma{} and normalize entries into a canonical representation that the rendering pipeline@comma{} session browser@comma{} and AI features operate on.  Currently supported backends are Claude Code (@samp{agent-log-claude.el}) and Codex (@samp{agent-log-codex.el}).  By default@comma{} the package auto-detects which tools are installed and activates the corresponding backends (@ref{Backend configuration, , Backend configuration}).
+The package supports multiple backends through a generic interface based on @code{cl-defstruct} and @code{cl-defmethod}.  Each backend knows how to discover sessions@comma{} and summarize its tool's calls.  What a record of a log holds@comma{} in either tool's format@comma{} is told by the package @samp{agent-transcript}@comma{} which @samp{agent} uses too.  Currently supported backends are Claude Code (@samp{agent-log-claude.el}) and Codex (@samp{agent-log-codex.el}).  By default@comma{} the package auto-detects which tools are installed and activates the corresponding backends (@ref{Backend configuration, , Backend configuration}).
 
 The package maintains a mirror directory of pre-rendered Markdown files@comma{} organized by project.  This means that standard tools such as @samp{consult-ripgrep}@comma{} Dired@comma{} and @samp{grep} work natively on readable content without any special integration.
 
@@ -139,7 +140,7 @@ The core capabilities of @samp{agent-log.el} are:
 @item
 @strong{Live updates}.  For active sessions@comma{} a @code{file-notify} watcher detects JSONL changes and brings both the @samp{.md} file on disk and the open buffer up to date (@ref{Live updates, , Live updates}).
 @item
-@strong{Outline navigation}.  Rendered buffers use @code{outline-minor-mode} for folding tool calls@comma{} thinking blocks@comma{} and tool results.  Dedicated keybindings jump between conversation turns (@ref{Navigation, , Navigation}).
+@strong{Outline navigation}.  Rendered buffers use @code{outline-minor-mode} for folding tool calls@comma{} thinking blocks@comma{} tool results@comma{} and text that the agent's program inserted rather than you.  Dedicated keybindings jump between conversation turns (@ref{Navigation, , Navigation}).
 @item
 @strong{Smart tool summaries}.  Each tool call is summarized by its most relevant input—the file path for Read/Write@comma{} the command for Bash@comma{} the pattern for Grep@comma{} and so on.
 @item
@@ -211,6 +212,7 @@ All user options belong to the @code{agent-log} customization group.  You can br
 * Backend configuration::
 * Directory configuration::
 * Display of thinking and tool sections::
+* What you typed and what was inserted::
 * Timestamps::
 * Tool output limits::
 * Session browser options::
@@ -274,6 +276,30 @@ The default value is @code{collapsed}.
 The user option @code{agent-log-show-tools} works identically but controls tool-use and tool-result sections.  It also defaults to @code{collapsed}.
 
 When both options are set to @code{hidden}@comma{} assistant turns that contain only tool calls and thinking (no visible text) are hidden entirely@comma{} including their heading and separator.
+
+@node What you typed and what was inserted
+@section What you typed and what was inserted
+
+The records of a log do not show by their role who wrote a text: the instructions of a skill@comma{} a reminder or the summary made by compaction stand in the log as messages of the user.  The package asks @samp{agent-transcript}@comma{} which goes by the labels Claude Code and Codex put on each text@comma{} and by a list of known forms where a log has no labels.
+
+Under a ``User'' heading stands only what someone submitted: prompts@comma{} among them those typed while the agent was working; slash commands@comma{} as typed; commands run with @samp{!}; and @samp{[image]} for an image.
+
+Everything else is a section of its own@comma{} which starts out collapsed whatever the two options above say@comma{} and which @samp{TAB} opens:
+
+@itemize
+@item
+@samp{Inserted: ...}: text that the program wrote@comma{} with its source@comma{} for example @samp{Inserted: skill request-review}@comma{} @samp{Inserted: compaction summary} or @samp{Inserted: project instructions}.  Project instructions are cut to @code{agent-log-max-tool-result-length}@comma{} since they are the same file in every session of a project.
+@item
+@samp{Message from ...}: a message from another session or agent.
+@item
+@samp{Task from ...}: the name of a task that one Codex agent gave another.  Codex encrypts most of these@comma{} so often only this line is there.
+@item
+@samp{Command output}: what a command run with @samp{!} printed.
+@end itemize
+
+The lines of these sections are quoted@comma{} so nothing in them is taken for a turn or for the end of the section.
+
+Files rendered by an earlier version keep their old form until their session goes on@comma{} or until you press @samp{g} in them.
 
 You can toggle individual sections interactively using @code{agent-log-toggle-section} (@ref{Section visibility, , Section visibility}).
 
@@ -361,7 +387,7 @@ The user option @code{agent-log-summary-backend} specifies the @samp{gptel} back
 
 The user option @code{agent-log-summary-model} specifies the @samp{gptel} model to use@comma{} for example @code{claude-haiku-4-5-20251001}.  A smaller@comma{} faster model is often sufficient for summarization.  When @code{nil} (the default)@comma{} it uses @code{gptel-model}.
 
-The user option @code{agent-log-summary-max-content-length} sets the maximum number of characters of conversation text sent to the LLM for summarization.  The package extracts the plain text of user and assistant messages (ignoring tool calls@comma{} thinking blocks@comma{} Claude local-command output@comma{} and injected system preambles) and stops collecting text once this limit is reached.  The default value is @code{8000}.  Increase this for longer@comma{} more detailed summaries at the cost of higher token usage and more foreground parsing; decrease it if you want to minimize API costs and UI disruption.
+The user option @code{agent-log-summary-max-content-length} sets the maximum number of characters of conversation text sent to the LLM for summarization.  The package takes what was said: prompts@comma{} slash commands@comma{} messages from other agents and replies@comma{} without tool calls@comma{} thinking blocks and inserted text (@ref{What you typed and what was inserted, , What you typed and what was inserted}).  It stops collecting text once this limit is reached.  The default value is @code{8000}.  Increase this for longer@comma{} more detailed summaries at the cost of higher token usage and more foreground parsing; decrease it if you want to minimize API costs and UI disruption.
 
 @node AI search options
 @section AI search options
@@ -810,11 +836,15 @@ The Settings column displays the current value of each option (e.g.@comma{} @cod
 @node Backend architecture
 @section Backend architecture
 
-The package uses a generic interface to support multiple AI coding agents.  The base type @code{agent-log-backend} (defined with @code{cl-defstruct}) provides shared slots for the backend name@comma{} key symbol@comma{} root directory@comma{} and rendered directory.  Each backend extends this type via @code{:include} and implements a set of generic functions (@code{cl-defgeneric} / @code{cl-defmethod}) that handle backend-specific operations: session discovery@comma{} JSONL entry normalization@comma{} conversation filtering@comma{} tool input summarization@comma{} and session resumption.
+The package uses a generic interface to support multiple AI coding agents.  The base type @code{agent-log-backend} (defined with @code{cl-defstruct}) provides shared slots for the backend name@comma{} key symbol@comma{} root directory@comma{} and rendered directory.  Each backend extends this type via @code{:include} and implements a set of generic functions (@code{cl-defgeneric} / @code{cl-defmethod}) that handle backend-specific operations: session discovery@comma{} session metadata@comma{} tool input summarization@comma{} and session resumption.
 
 Backend files are loaded lazily.  When a backend is first accessed (e.g. during @code{agent-log-browse-sessions})@comma{} the package calls @code{require} on the backend's feature name and the backend registers a singleton instance in a global registry.  The registry maps backend key symbols to struct instances@comma{} so all dispatch goes through the struct's type.
 
-The rendering pipeline@comma{} session browser@comma{} live update mechanism@comma{} AI summaries@comma{} and AI search all operate on a normalized intermediate representation.  Each backend's @code{agent-log--normalize-entries} method converts its native JSONL format into canonical plists that the generic code expects.  Core functions such as @code{agent-log--render-to-file} and @code{agent-log--extract-conversation-text} receive a backend instance and thread it through to generic dispatch points (conversation filtering@comma{} entry classification@comma{} tool summarization@comma{} text extraction).  The convenience function @code{agent-log--read-all-sessions} returns merged sessions from all active backends@comma{} sorted most-recent-first; individual buffers store their backend in the buffer-local variable @code{agent-log--backend}@comma{} set when a session is opened.  This means the core of the package is backend-agnostic: adding a new backend requires only implementing the generic functions@comma{} with no changes to the core file.
+Rendering@comma{} live updates and summaries work on turns.  @code{agent-log--turns} makes them from the records of a log.  A turn has a role@comma{} a time@comma{} its place in the log@comma{} and a list of parts@comma{} such as a prompt@comma{} a reply@comma{} a tool call or an inserted text.  The generic function @code{agent-log--parts} returns the parts of a record; its default method asks @samp{agent-transcript}@comma{} and a backend for another tool can have a method of its own.  @code{agent-log--join-turns} lets a backend put records together into turns@comma{} as the one for Codex does.
+
+What names and dates a session comes from a separate function@comma{} @code{agent-log--metadata-records}.  It keeps rules of its own about which text counts@comma{} because the name of a rendered file depends on them@comma{} and a file whose name changes is moved.
+
+The convenience function @code{agent-log--read-all-sessions} returns merged sessions from all active backends@comma{} sorted most-recent-first; individual buffers store their backend in the buffer-local variable @code{agent-log--backend}@comma{} set when a session is opened.  This means the core of the package is backend-agnostic: adding a new backend requires only implementing the generic functions@comma{} with no changes to the core file.
 
 @node Data sources
 @section Data sources
@@ -875,11 +905,11 @@ The maintenance command @code{agent-log-rendered-index-audit} reports those stat
 @node Rendering pipeline
 @section Rendering pipeline
 
-The rendering pipeline operates in three stages: parse@comma{} normalize@comma{} filter.  First@comma{} the JSONL file is parsed into raw plists.  Then each backend's @code{agent-log--normalize-entries} method converts the raw entries to a canonical format (for Claude Code this is a no-op since the native format is already canonical; for Codex it unwraps the envelope@comma{} converts content types@comma{} strips system XML@comma{} and merges consecutive entries of the same role into single turns).  Finally@comma{} the backend's @code{agent-log--filter-conversation} and @code{agent-log--conversation-entry-p} methods select @code{user} and @code{assistant} entries while excluding system-generated messages.  For Claude Code@comma{} system entries are those whose content starts with known XML tags such as @samp{<local-command-stdout>} or @samp{<command-name>}.  For Codex@comma{} system entries are those starting with @samp{<environment_context>}@comma{} @samp{<permissions>}@comma{} @samp{<turn_aborted>}@comma{} or @samp{<collaboration_mode>}.
+Rendering has three stages.  First@comma{} @code{agent-log--read-log} parses the JSONL file into records@comma{} each with its place in the file.  Then @code{agent-log--turns} makes turns of them.  For Claude Code every record that holds something said or done is a turn; for Codex@comma{} which writes a record for each item@comma{} those that follow one another with the same role are one turn.  Finally@comma{} @code{agent-log--render-entry} renders each turn.
 
-Filtered entries are rendered as Markdown with @samp{##} headings for conversation turns and @samp{####} headings for tool calls and thinking blocks.  User turns show any text content followed by tool results.  Assistant turns show thinking blocks@comma{} text content@comma{} and tool-use summaries.
+Turns are rendered as Markdown with @samp{##} headings for turns and @samp{####} headings for sections: thinking@comma{} tool calls@comma{} tool results and inserted text.  A user turn shows what was typed first and its sections after that; one that has only sections gets no heading@comma{} and follows on from the turn before.  An assistant turn keeps the order of the log.  A reply that follows a section gets a new heading@comma{} so that it does not become part of the section (@ref{What you typed and what was inserted, , What you typed and what was inserted}).
 
-The session header (the @samp{# Session: ...} line at the top of each rendered file) derives its project name from the @code{progress} entry in the JSONL@comma{} which contains the working directory.  Not all sessions have a @code{progress} entry; when one is absent@comma{} the package falls back to the working directory@comma{} first timestamp and first user text found near the top of the transcript@comma{} and for whichever of those the transcript lacks@comma{} to @samp{history.jsonl}@comma{} looked up by session ID@.  The session date prefers the first conversation turn timestamp@comma{} falling back to the progress or session metadata timestamp when a log has been created but no user message has been recorded yet.
+The session header (the @samp{# Session: ...} line at the top of each rendered file) derives its project name from the @code{progress} entry among the session's metadata records@comma{} which contains the working directory.  Not all sessions have a @code{progress} entry; when one is absent@comma{} the package falls back to the working directory@comma{} first timestamp and first user text found near the top of the transcript@comma{} and for whichever of those the transcript lacks@comma{} to @samp{history.jsonl}@comma{} looked up by session ID@.  The session date prefers the first conversation turn timestamp@comma{} falling back to the progress or session metadata timestamp when a log has been created but no user message has been recorded yet.
 
 @node Live update mechanism
 @section Live update mechanism

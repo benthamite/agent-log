@@ -94,7 +94,9 @@
                    "INSTRUCTIONS")
                (or ">" " "))
           "# AGENTS.md instructions"))
-  "Regexp matching system-generated text in Codex user entries.")
+  "Regexp matching text that does not name a session.
+This is not the list of what Codex inserts, which the package
+agent-transcript has.  See `agent-log--metadata-records'.")
 
 (defconst agent-log-codex--uuid-regexp
   (rx (= 8 hex) "-" (= 4 hex) "-" (= 4 hex) "-"
@@ -657,232 +659,73 @@ returns just the UUID portion."
       (match-string 1 file)
     (file-name-sans-extension (file-name-nondirectory file))))
 
-;;;;;; Entry normalization
+;;;;;; Turns
 
-(cl-defmethod agent-log--normalize-entries ((_backend agent-log-codex) entries)
-  "Normalize Codex ENTRIES to the canonical agent-log format.
-Each Codex entry is an envelope {timestamp, type, payload}.
-This converts them to the format expected by the rendering pipeline:
-  (:type ROLE :message (:role ROLE :content CONTENT) :timestamp TS)
-and merges consecutive entries of the same role into single turns."
-  (let (normalized)
-    (dolist (entry entries)
-      (when-let* ((item (agent-log-codex--normalize-entry entry)))
-        (push (append item (agent-log-codex--offset entry)) normalized)))
-    (agent-log-codex--merge-consecutive-turns (nreverse normalized))))
-
-(defun agent-log-codex--offset (entry)
-  "Return the offset of ENTRY in its log as a plist, or nil if it has none."
-  (when-let* ((start (plist-get entry :log-start)))
-    (list :log-start start)))
-
-(defun agent-log-codex--normalize-entry (entry)
-  "Normalize a single Codex ENTRY to canonical format, or nil to skip."
-  (let ((type (plist-get entry :type))
-        (ts (plist-get entry :timestamp))
-        (payload (plist-get entry :payload)))
-    (pcase type
-      ("session_meta"
-       ;; Synthesize a progress entry for metadata extraction.
-       (list :type "progress"
-             :cwd (plist-get payload :cwd)
-             :timestamp (or (plist-get payload :timestamp) ts)))
-      ("response_item"
-       (agent-log-codex--normalize-response-item payload ts))
-      (_ nil))))
-
-(defun agent-log-codex--normalize-response-item (payload ts)
-  "Normalize a response_item PAYLOAD with timestamp TS."
-  (let ((item-type (plist-get payload :type))
-        (role (plist-get payload :role)))
-    (pcase item-type
-      ("message"
-       (pcase role
-         ("user"
-          (when-let* ((content (agent-log-codex--normalize-content
-                                (plist-get payload :content)))
-                      ((agent-log-codex--content-non-empty-p content)))
-            (list :type "user"
-                  :message (list :role "user" :content content)
-                  :timestamp ts)))
-         ("assistant"
-          (when-let* ((content (agent-log-codex--normalize-content
-                                (plist-get payload :content)))
-                      ((agent-log-codex--content-non-empty-p content)))
-            (list :type "assistant"
-                  :message (list :role "assistant" :content content)
-                  :timestamp ts)))
-         ("developer" nil)            ; system instructions, skip
-         (_ nil)))
-      ("function_call"
-       (let* ((name (plist-get payload :name))
-              (args-str (plist-get payload :arguments))
-              (input (agent-log-codex--parse-arguments args-str)))
-         (list :type "assistant"
-               :message (list :role "assistant"
-                              :content (list (list :type "tool_use"
-                                                   :name name
-                                                   :input input)))
-               :timestamp ts)))
-      ("function_call_output"
-       (let ((output (or (plist-get payload :output) "")))
-         (list :type "user"
-               :message (list :role "user"
-                              :content (list (list :type "tool_result"
-                                                   :content output)))
-               :timestamp ts)))
-      ("web_search_call"
-       (let* ((action (plist-get payload :action))
-              (query (when action (plist-get action :query))))
-         (list :type "assistant"
-               :message (list :role "assistant"
-                              :content (list (list :type "tool_use"
-                                                   :name "WebSearch"
-                                                   :input (list :query (or query "")))))
-               :timestamp ts)))
-      ("custom_tool_call"
-       (let ((name (plist-get payload :name))
-             (input-str (plist-get payload :input)))
-         (list :type "assistant"
-               :message (list :role "assistant"
-                              :content (list (list :type "tool_use"
-                                                   :name (or name "custom_tool")
-                                                   :input (list :input (or input-str "")))))
-               :timestamp ts)))
-      ("custom_tool_call_output"
-       (let ((output (or (plist-get payload :output) "")))
-         (list :type "user"
-               :message (list :role "user"
-                              :content (list (list :type "tool_result"
-                                                   :content output)))
-               :timestamp ts)))
-      ("reasoning"
-       ;; Codex reasoning is encrypted; extract summary if available.
-       (let ((summary (plist-get payload :summary)))
-         (when (and (listp summary) summary)
-           (let ((text (mapconcat
-                        (lambda (s) (or (plist-get s :text) ""))
-                        summary "")))
-             (unless (string-empty-p text)
-               (list :type "assistant"
-                     :message (list :role "assistant"
-                                    :content (list (list :type "thinking"
-                                                         :thinking text)))
-                     :timestamp ts))))))
-      (_ nil))))
-
-(defun agent-log-codex--normalize-content (content)
-  "Normalize Codex message CONTENT to canonical format.
-Converts `input_text' and `output_text' items to `text' items,
-and strips system-generated XML blocks."
-  (cond
-   ((stringp content) content)
-   ((listp content)
-    (let (items)
-      (dolist (item content)
-        (let ((type (plist-get item :type)))
-          (pcase type
-            ((or "input_text" "output_text")
-             (let ((text (plist-get item :text)))
-               (unless (and (stringp text)
-                            (string-match-p
-                             agent-log-codex--system-text-regexp text))
-                 (push (list :type "text" :text text) items))))
-            (_ (push item items)))))
-      (nreverse items)))
-   (t content)))
-
-(defun agent-log-codex--content-non-empty-p (content)
-  "Return non-nil if CONTENT has meaningful data.
-A string is non-empty if it is non-blank; a list is non-empty
-if it has at least one element."
-  (cond
-   ((stringp content) (not (string-empty-p (string-trim content))))
-   ((listp content) (consp content))
-   (t nil)))
-
-(defun agent-log-codex--parse-arguments (args-string)
-  "Parse a Codex function_call arguments JSON string into a plist.
-Returns nil if parsing fails."
-  (when (and (stringp args-string) (not (string-empty-p args-string)))
-    (condition-case nil
-        (json-parse-string args-string :object-type 'plist)
-      (error nil))))
-
-(defun agent-log-codex--merge-consecutive-turns (entries)
-  "Merge consecutive ENTRIES of the same role into single turns.
-This groups tool calls with their preceding assistant message and
-tool results with their following user message, matching Claude's
-turn-based format."
-  (let (result current)
-    (dolist (entry entries)
-      (let ((type (plist-get entry :type)))
-        (if (and current (equal type (plist-get current :type))
-                 ;; Only merge user/assistant, not progress.
-                 (member type '("user" "assistant")))
-            ;; Merge content into current turn.
-            (let* ((cur-msg (plist-get current :message))
-                   (cur-content (plist-get cur-msg :content))
-                   (new-msg (plist-get entry :message))
-                   (new-content (plist-get new-msg :content))
-                   (merged (agent-log-codex--merge-content
-                            cur-content new-content)))
-              (plist-put cur-msg :content merged))
-          ;; Different role or non-mergeable; push current, start new.
-          (when current (push current result))
-          (setq current (copy-tree entry)))))
-    (when current (push current result))
-    (nreverse result)))
-
-(defun agent-log-codex--merge-content (a b)
-  "Merge two content values A and B.
-Both may be strings or lists of content items."
-  (let ((a-list (if (stringp a) (list (list :type "text" :text a))
-                  (if (listp a) a nil)))
-        (b-list (if (stringp b) (list (list :type "text" :text b))
-                  (if (listp b) b nil))))
-    (append a-list b-list)))
-
-;;;;;; Entry filtering
-
-(cl-defmethod agent-log--filter-conversation ((backend agent-log-codex) entries)
-  "Filter ENTRIES to user and assistant messages, excluding system entries."
-  (seq-filter (lambda (entry) (agent-log--conversation-entry-p backend entry))
-              entries))
-
-(cl-defmethod agent-log--conversation-entry-p ((backend agent-log-codex) entry)
-  "Return non-nil if ENTRY is a genuine conversation message."
-  (let ((type (plist-get entry :type)))
-    (and (member type '("user" "assistant"))
-         (not (agent-log--system-entry-p backend entry)))))
-
-(cl-defmethod agent-log--system-entry-p ((_backend agent-log-codex) entry)
-  "Return non-nil if ENTRY is a system-generated message.
-These are user-role entries whose text starts with known system
-preambles, or entries containing only tool results with no user text."
-  (let* ((message (plist-get entry :message))
-         (content (plist-get message :content)))
-    (cond
-     ;; String content starting with a known system preamble.
-     ((stringp content)
-      (string-match-p agent-log-codex--system-text-regexp content))
-     ;; List content: system if all text items start with a known preamble.
-     ((listp content)
-      (let ((text-items (seq-filter
-                         (lambda (item)
-                           (equal (plist-get item :type) "text"))
-                         content)))
-        (and text-items
-             (seq-every-p
-              (lambda (item)
-                (let ((text (plist-get item :text)))
-                  (and (stringp text)
-                       (string-match-p agent-log-codex--system-text-regexp
-                                       text))))
-              text-items))))
-     (t nil))))
+(cl-defmethod agent-log--join-turns ((_backend agent-log-codex) turns)
+  "Join those of TURNS that follow one another and have the same role.
+Codex writes a record for each thing it says or does."
+  (let (joined)
+    (dolist (turn turns)
+      (let ((last (car joined)))
+        (if (equal (plist-get turn :role) (plist-get last :role))
+            (plist-put last :parts (append (plist-get last :parts)
+                                           (plist-get turn :parts)))
+          (push turn joined))))
+    (nreverse joined)))
 
 ;;;;;; Metadata extraction
+
+(cl-defmethod agent-log--metadata-records ((_backend agent-log-codex) records)
+  "Return what RECORDS say about the session, which is in their payloads."
+  (delq nil (mapcar #'agent-log-codex--metadata-record records)))
+
+(defun agent-log-codex--metadata-record (record)
+  "Return what Codex RECORD says about its session, or nil if nothing."
+  (let ((payload (plist-get record :payload))
+        (time (plist-get record :timestamp)))
+    (pcase (plist-get record :type)
+      ("session_meta"
+       (list :type "progress"
+             :cwd (plist-get payload :cwd)
+             :timestamp (or (plist-get payload :timestamp) time)))
+      ("response_item"
+       (when-let* ((role (agent-log-codex--item-role payload)))
+         (list :type role :timestamp time
+               :texts (agent-log-codex--naming-texts payload)))))))
+
+(defun agent-log-codex--item-role (payload)
+  "Return whose message the item in PAYLOAD counts as, or nil for nobody's."
+  (pcase (plist-get payload :type)
+    ("message"
+     (let ((role (plist-get payload :role)))
+       (and (member role '("user" "assistant"))
+            (agent-log-codex--naming-blocks payload)
+            role)))
+    ((or "function_call" "custom_tool_call" "web_search_call") "assistant")
+    ((or "function_call_output" "custom_tool_call_output") "user")
+    ("reasoning"
+     (and (seq-some (lambda (block)
+                      (not (member (plist-get block :text) '(nil ""))))
+                    (plist-get payload :summary))
+          "assistant"))))
+
+(defun agent-log-codex--naming-blocks (payload)
+  "Return the blocks of the message in PAYLOAD that may name its session."
+  (let ((content (plist-get payload :content)))
+    (seq-remove
+     (lambda (block)
+       (let ((text (plist-get block :text)))
+         (and (stringp text)
+              (string-match-p agent-log-codex--system-text-regexp text))))
+     (if (stringp content)
+         (and (not (string-blank-p content))
+              (list (list :type "text" :text content)))
+       content))))
+
+(defun agent-log-codex--naming-texts (payload)
+  "Return the texts of the message in PAYLOAD that may name its session."
+  (delq nil (mapcar (lambda (block) (plist-get block :text))
+                    (agent-log-codex--naming-blocks payload))))
 
 (cl-defmethod agent-log--extract-session-metadata ((_backend agent-log-codex) entries)
   "Extract project and date from ENTRIES into buffer-local variables."
@@ -894,28 +737,14 @@ preambles, or entries containing only tool results with no user text."
               ((not (string-empty-p cwd))))
     (setq agent-log--session-project cwd)))
 
-(cl-defmethod agent-log--first-user-text ((backend agent-log-codex) entries)
-  "Return the text of the first genuine user message in ENTRIES."
-  (when-let* ((first-user (seq-find
-                           (lambda (e)
-                             (and (equal (plist-get e :type) "user")
-                                  (not (agent-log--system-entry-p backend e))))
-                           entries))
-              (message (plist-get first-user :message))
-              (content (plist-get message :content)))
-    (cond
-     ((stringp content) content)
-     ((listp content)
-      (let ((texts '()))
-        (dolist (item content)
-          (when (equal (plist-get item :type) "text")
-            (let ((text (plist-get item :text)))
-              (when (and (stringp text)
-                         (not (string-match-p
-                               agent-log-codex--system-text-regexp text)))
-                (push text texts)))))
-        (car (nreverse texts))))
-     (t nil))))
+(cl-defmethod agent-log--first-user-text ((_backend agent-log-codex) entries)
+  "Return the first text in the first user turn among ENTRIES."
+  (cl-flet ((user-p (entry) (equal (plist-get entry :type) "user")))
+    (cl-loop for entry in (seq-take-while
+                           #'user-p
+                           (seq-drop-while (lambda (entry) (not (user-p entry)))
+                                           entries))
+             thereis (car (plist-get entry :texts)))))
 
 ;;;;;; Tool input summaries
 
@@ -927,7 +756,7 @@ preambles, or entries containing only tool results with no user text."
     ("apply_patch"
      (agent-log-codex--summarize-apply-patch input))
     ("WebSearch"
-     (format "> **query**: %s" (or (plist-get input :query) "?")))
+     (format "> **query**: %s" (or (plist-get input :query) "")))
     (_ "")))
 
 (defun agent-log-codex--summarize-exec-command (input)
@@ -953,34 +782,13 @@ preambles, or entries containing only tool results with no user text."
         (format "> %s" (agent-log--truncate-string
                         patch agent-log-max-tool-input-length))))))
 
-;;;;;; Message text extraction
-
-(cl-defmethod agent-log--extract-message-text ((_backend agent-log-codex) content)
-  "Extract plain text from message CONTENT.
-Tool-use, tool-result, and thinking blocks are ignored."
-  (cond
-   ((stringp content) content)
-   ((listp content)
-    (let ((texts '()))
-      (dolist (item content)
-        (when (equal (plist-get item :type) "text")
-          (let ((text (plist-get item :text)))
-            (when (and text (not (string-empty-p (string-trim text))))
-              (push text texts)))))
-      (string-join (nreverse texts) "\n")))
-   (t "")))
+;;;;;; Summaries
 
 (cl-defmethod agent-log--summary-line-candidate-p ((_backend agent-log-codex) line)
-  "Return non-nil if LINE may contain Codex summary text."
-  (and (string-match-p
-        "\"type\"[[:space:]]*:[[:space:]]*\"response_item\"" line)
+  "Return non-nil if LINE, the start of a log line, may hold something said."
+  (and (string-match-p "\"type\"[[:space:]]*:[[:space:]]*\"response_item\"" line)
        (string-match-p
-        "\"type\"[[:space:]]*:[[:space:]]*\"message\"" line)
-       (string-match-p
-        "\"role\"[[:space:]]*:[[:space:]]*\"\\(?:user\\|assistant\\)\""
-        line)
-       (not (string-match-p "# AGENTS\\.md instructions\\|<INSTRUCTIONS"
-                            line))))
+        "\"type\"[[:space:]]*:[[:space:]]*\"\\(?:agent_\\)?message\"" line)))
 
 ;;;;;; Active sessions
 
