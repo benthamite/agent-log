@@ -168,7 +168,7 @@ This entry point is intended for a separate batch Emacs process."
            '((clientInfo
               (name . "agent-log")
               (title . "Agent Log")
-              (version . "0.4.0"))))
+              (version . "0.5.0"))))
           (agent-log-codex-repair--notify-initialized process)
           (agent-log-codex-repair--write-cache
            (agent-log-codex-repair--validate-catalog
