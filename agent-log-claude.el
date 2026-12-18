@@ -994,7 +994,8 @@ operations); otherwise write to disk."
                               :sessionId (agent-log-claude--sanitize-for-json session-id)))
                        "\n"))
          (size (file-attribute-size (file-attributes jsonl-file)))
-         (end (+ size (length line)))
+         ;; `json-serialize' returns characters, not bytes, before Emacs 30.
+         (end (+ size (string-bytes line)))
          (entry (gethash session-id (or index (agent-log--read-index))))
          (props (list :custom-title t)))
     (let ((coding-system-for-write 'binary))

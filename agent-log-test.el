@@ -50,8 +50,13 @@ Cleans up afterwards."
     (buffer-string)))
 
 (defun agent-log-test--line (&rest record)
-  "Return the line a log has for RECORD, a plist, as UTF-8 bytes."
-  (concat (json-serialize record) "\n"))
+  "Return the line a log has for RECORD, a plist, as UTF-8 bytes.
+Before Emacs 30 `json-serialize' returns characters."
+  (let ((json (json-serialize record)))
+    (concat (if (multibyte-string-p json)
+                (encode-coding-string json 'utf-8)
+              json)
+            "\n")))
 
 (defun agent-log-test--item (&rest payload)
   "Return the line a Codex log has for a response item with PAYLOAD."
@@ -4588,9 +4593,34 @@ The new watch can have the same descriptor as the old."
       (let ((new agent-log--watcher)
             (watches (agent-log-test--watches)))
         (setcar old (car new))
-        (agent-log--handle-watch-event old 'stopped)
+        (agent-log--handle-watch-event old (list 'stopped log))
         (should (eq agent-log--watcher new))
         (should (= (agent-log-test--watches) watches))))))
+
+(ert-deftest agent-log-test-watcher/folder-is-watched ()
+  "With inotify, which watches the folder, no watch ends as a log is replaced.
+The events are those it gives when a file takes the log's name: one from
+the same folder, then one from another folder."
+  (agent-log-test--with-open-log 'claude-code
+      (agent-log-test--said 'claude-code "user" "Hello")
+    (agent-log--start-watcher)
+    (let ((other (concat log ".new")))
+      (pcase-dolist (`(,text . ,event) (list (list "One" 'renamed other log)
+                                             (list "Another" 'created log)))
+        (agent-log-test--write-bytes
+         log (apply #'concat
+                    (make-list 3 (agent-log-test--said 'claude-code "user" text))))
+        (setq agent-log--render-state 'done)
+        (agent-log--handle-watch-event agent-log--watcher event)
+        (should (= (agent-log-test--count (concat text "\n")) 3))
+        (should agent-log--watcher))
+      (should (= agent-log-test--renders 2))
+      ;; The log itself gets another name, and `stopped' will follow.
+      (agent-log-test--write-bytes
+       log (agent-log-test--said 'claude-code "user" "More") t)
+      (agent-log--handle-watch-event agent-log--watcher
+                                     (list 'renamed log other))
+      (should (= (agent-log-test--count "More") 0)))))
 
 (ert-deftest agent-log-test-watcher/log-moves ()
   "When a session's log is elsewhere, the buffer shows and follows that one."
@@ -4888,6 +4918,23 @@ LABELS are what Codex says each is."
                   'claude-code
                   (agent-log-test--user "Do it" :isSidechain t))
                  "---\n\n## User — T\n\nDo it\n\n")))
+
+(ert-deftest agent-log-test-shows/no-agent-installed ()
+  "With no agent installed there is no backend, and a log is still rendered."
+  (agent-log-test--with-temp-dir
+    (let ((agent-log-rendered-directory agent-log-test--dir)
+          (log (agent-log-test--write-file "log.jsonl" "")))
+      (agent-log-test--write-bytes
+       log (concat (agent-log-test--line :type "progress" :cwd "/p")
+                   (agent-log-test--user "Hello")
+                   (agent-log-test--said 'claude-code "assistant" "Hi")))
+      (cl-letf (((symbol-function 'agent-log--default-backend) #'ignore)
+                ((symbol-function 'agent-log--active-backend-instances) #'ignore))
+        (let ((text (agent-log-test--file-text
+                     (plist-get (agent-log--render-to-file "s" (list :file log))
+                                :file))))
+          (should (string-match-p "^Hello$" text))
+          (should (string-match-p "^Hi$" text)))))))
 
 (ert-deftest agent-log-test-shows/nul-chars ()
   "NUL characters, with which Emacs takes a file for binary, are replaced."

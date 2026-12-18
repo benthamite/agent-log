@@ -134,14 +134,17 @@ METADATA is a plist with at least :display, :timestamp, :project,
 
 (cl-defgeneric agent-log--parts (backend record)
   "Return what log RECORD of BACKEND holds, as a list of parts.
-`agent-transcript-parts' says what a part is."
+`agent-transcript-parts' says what a part is.  Without a BACKEND, which is
+so when no agent is installed, RECORD is taken for one of Claude Code."
+  (:method ((_backend null) record)
+   (agent-transcript-parts 'claude-code record))
   (:method ((backend agent-log-backend) record)
    (agent-transcript-parts (agent-log-backend-key backend) record)))
 
 (cl-defgeneric agent-log--join-turns (backend turns)
   "Return TURNS, one for each record of a log of BACKEND, as it shows them.
 A backend that writes one turn in many records puts them together here."
-  (:method ((_backend agent-log-backend) turns) turns))
+  (:method (_backend turns) turns))
 
 (cl-defgeneric agent-log--metadata-records (backend records)
   "Return what RECORDS of a log of BACKEND say about the session as a whole.
@@ -150,7 +153,8 @@ ran, in `:cwd', and \"user\" or \"assistant\" when it is a message; and
 with `:timestamp'.  What counts as a message here can differ from what
 `agent-log--turns' shows.  The names of rendered files depend on it, and
 agent-log moves a file whose name changes, so do not bring the two in
-line.")
+line."
+  (:method ((_backend null) records) records))
 
 (cl-defgeneric agent-log--extract-session-metadata (backend entries)
   "Extract session metadata from ENTRIES for BACKEND.
@@ -3004,7 +3008,7 @@ COLLECTION is a list of strings or an alist of (string . value)."
              (lambda (event)
                (when (buffer-live-p buffer)
                  (with-current-buffer buffer
-                   (agent-log--handle-watch-event watcher (cadr event)))))))
+                   (agent-log--handle-watch-event watcher (cdr event)))))))
     (setq agent-log--watcher watcher))
   (agent-log--handle-file-change))
 
@@ -3014,23 +3018,37 @@ COLLECTION is a list of strings or an alist of (string . value)."
     (setq agent-log--watcher nil)
     (file-notify-rm-watch (car watcher))))
 
-(defun agent-log--handle-watch-event (watcher action)
-  "Act on file notification ACTION about the log, which came from WATCHER.
-Ignore it unless WATCHER is the current one.  A watch ends when another
-file takes the log's name, as happens when secrets are redacted from it.
-Then watch the new file, and give up what was known about updating from
-the old one."
+(defun agent-log--handle-watch-event (watcher event)
+  "Act on file notification EVENT about the log, which came from WATCHER.
+EVENT is a list of the action and of the files it names.  Ignore it
+unless WATCHER is the current one.
+
+Another file can take the log's name, as happens when secrets are
+redacted from it.  A watch on the file ends then, and the new file needs
+one of its own.  With inotify the watch is on the folder, and goes on."
   (when (eq watcher agent-log--watcher)
-    (pcase action
-      ;; `stopped' follows these.
-      ((or 'deleted 'renamed))
-      ('stopped
+    (pcase event
+      (`(stopped . ,_)
        (setq agent-log--watcher nil)
        (when (file-exists-p agent-log--source-file)
-         (unless (consp agent-log--render-state)
-           (setq agent-log--render-state nil))
+         (agent-log--forget-render-state)
          (agent-log--start-watcher)))
+      ((or `(created . ,_)
+           (and `(renamed ,_ ,new)
+                (guard (equal (file-name-nondirectory new)
+                              (file-name-nondirectory
+                               agent-log--source-file)))))
+       (agent-log--forget-render-state)
+       (agent-log--handle-file-change))
+      ;; `stopped' follows these.
+      (`(,(or 'deleted 'renamed) . ,_))
       (_ (agent-log--handle-file-change)))))
+
+(defun agent-log--forget-render-state ()
+  "Give up what was known about updating, as the log is another file now.
+A render that is under way goes on."
+  (unless (consp agent-log--render-state)
+    (setq agent-log--render-state nil)))
 
 (defun agent-log--handle-file-change ()
   "Add what the log got to the current buffer and its rendered file."
