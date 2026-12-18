@@ -34,6 +34,7 @@
 (require 'cl-lib)
 (require 'seq)
 (require 'agent-log)
+(require 'agent-transcript)
 
 ;;;;; Soft dependency: claude-code
 
@@ -385,8 +386,7 @@ which case that partial line is dropped."
 
 (defun agent-log-claude--parse-line (line)
   "Return LINE parsed as a JSON object, or nil if it is malformed."
-  (ignore-errors
-    (agent-log--parse-json-line (decode-coding-string line 'utf-8))))
+  (agent-transcript-parse-line (decode-coding-string line 'utf-8)))
 
 (defun agent-log-claude--hidden-by-resume-p (head tail)
   "Return non-nil if /resume hides a session given its windows HEAD and TAIL.
@@ -1001,20 +1001,27 @@ reading the entire file when it is smaller than TAIL-BYTES."
 
 (defun agent-log-claude--append-custom-title (jsonl-file session-id title &optional index)
   "Append a custom-title entry to JSONL-FILE for SESSION-ID with TITLE.
-Also updates the cached JSONL size so that `agent-log--ensure-rendered'
-does not treat the file as stale.  When INDEX is non-nil, merge the
-new size into it (for batch operations); otherwise write to disk."
-  (let ((entry (json-serialize
-                (list :type "custom-title"
-                      :customTitle (agent-log-claude--sanitize-for-json title)
-                      :sessionId (agent-log-claude--sanitize-for-json session-id)))))
+A rendered file that held the whole log still does, since a title is not
+rendered, so move its end in the index past the new entry.  One that was
+behind stays behind.  When INDEX is non-nil, update it (for batch
+operations); otherwise write to disk."
+  (let* ((line (concat (json-serialize
+                        (list :type "custom-title"
+                              :customTitle (agent-log-claude--sanitize-for-json title)
+                              :sessionId (agent-log-claude--sanitize-for-json session-id)))
+                       "\n"))
+         (size (file-attribute-size (file-attributes jsonl-file)))
+         (end (+ size (length line)))
+         (entry (gethash session-id (or index (agent-log--read-index))))
+         (props (list :custom-title t)))
     (let ((coding-system-for-write 'binary))
-      (write-region (concat entry "\n") nil jsonl-file t 'quiet))
-    (when-let* ((new-size (file-attribute-size (file-attributes jsonl-file))))
-      (let ((props (list :jsonl-size new-size :custom-title t)))
-        (if index
-            (agent-log--index-merge index session-id props)
-          (agent-log--index-update-props session-id props))))))
+      (write-region line nil jsonl-file t 'quiet))
+    (when (and (eql (plist-get entry :jsonl-size) size)
+               (= end (file-attribute-size (file-attributes jsonl-file))))
+      (setq props (plist-put props :jsonl-size end)))
+    (if index
+        (agent-log--index-merge index session-id props)
+      (agent-log--index-update-props session-id props))))
 
 (defun agent-log-claude--sanitize-for-json (str)
   "Return STR as a multibyte string without text properties.
@@ -1052,12 +1059,15 @@ PREVIOUS-ONELINE is the previous summary title, if one existed."
 
 (defun agent-log-claude--latest-custom-title (jsonl-file)
   "Return the latest custom title in JSONL-FILE, or nil."
-  (cl-loop for line in (reverse (agent-log--read-file-lines jsonl-file))
-           for entry = (ignore-errors (json-parse-string line
-                                                         :object-type 'plist))
-           when (and (equal (plist-get entry :type) "custom-title")
-                     (plist-get entry :customTitle))
-           return (plist-get entry :customTitle)))
+  (let (title)
+    (agent-transcript-map-lines
+     jsonl-file
+     (lambda (line &rest _)
+       (when (string-search "\"custom-title\"" line)
+         (let ((entry (agent-transcript-parse-line line)))
+           (when (equal (plist-get entry :type) "custom-title")
+             (setq title (or (plist-get entry :customTitle) title)))))))
+    title))
 
 (defun agent-log-claude--session-end-handler (message)
   "Handle a Claude Code event MESSAGE, triggering actions on session end.

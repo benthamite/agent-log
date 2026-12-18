@@ -18,6 +18,7 @@ jobs:
           version: ${{ matrix.emacs-version }}
       - name: Clone dependencies
         run: |
+          git clone --depth 1 https://github.com/benthamite/agent-transcript.git ../agent-transcript
           git clone --depth 1 https://github.com/jrblevin/markdown-mode.git ../markdown-mode
           git clone --depth 1 https://github.com/benthamite/codex.git ../codex
           git clone --depth 1 https://github.com/benthamite/agent.git ../agent

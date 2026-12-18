@@ -17,11 +17,13 @@ Key capabilities:
 
 ## Installation
 
-**Requirements:** Emacs 29.1 or later, [markdown-mode](https://jblevins.org/projects/markdown-mode/) 2.6 or later, and [transient](https://github.com/magit/transient) 0.13.3 or later.
+**Requirements:** Emacs 29.1 or later, [agent-transcript](https://github.com/benthamite/agent-transcript) 0.1.0 or later, [markdown-mode](https://jblevins.org/projects/markdown-mode/) 2.6 or later, and [transient](https://github.com/magit/transient) 0.13.3 or later.
 
 ### package-vc (built-in since Emacs 30)
 
 ```emacs-lisp
+(use-package agent-transcript
+  :vc (:url "https://github.com/benthamite/agent-transcript"))
 (use-package agent-log
   :vc (:url "https://github.com/benthamite/agent-log"))
 ```
@@ -29,6 +31,8 @@ Key capabilities:
 ### Elpaca
 
 ```emacs-lisp
+(use-package agent-transcript
+  :ensure (:host github :repo "benthamite/agent-transcript"))
 (use-package agent-log
   :ensure (:host github :repo "benthamite/agent-log"))
 ```
@@ -36,6 +40,8 @@ Key capabilities:
 ### straight.el
 
 ```emacs-lisp
+(use-package agent-transcript
+  :straight (:host github :repo "benthamite/agent-transcript"))
 (use-package agent-log
   :straight (:host github :repo "benthamite/agent-log"))
 ```

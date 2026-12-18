@@ -44,6 +44,7 @@
 (require 'cl-lib)
 (require 'json)
 (require 'agent-log)
+(require 'agent-transcript)
 
 (declare-function codex--start-subcommand "codex" (subcommand &optional args extra-args))
 (declare-function codex--app-server-launch-resume-session "codex-app-server" (session-id))
@@ -667,8 +668,13 @@ and merges consecutive entries of the same role into single turns."
   (let (normalized)
     (dolist (entry entries)
       (when-let* ((item (agent-log-codex--normalize-entry entry)))
-        (push item normalized)))
+        (push (append item (agent-log-codex--offset entry)) normalized)))
     (agent-log-codex--merge-consecutive-turns (nreverse normalized))))
+
+(defun agent-log-codex--offset (entry)
+  "Return the offset of ENTRY in its log as a plist, or nil if it has none."
+  (when-let* ((start (plist-get entry :log-start)))
+    (list :log-start start)))
 
 (defun agent-log-codex--normalize-entry (entry)
   "Normalize a single Codex ENTRY to canonical format, or nil to skip."
@@ -1406,7 +1412,7 @@ Always return nil so other `codex-event-hook' handlers still run."
   "Return the Codex session ID from hook MESSAGE."
   (let* ((json-data (plist-get message :json-data))
          (data (if (stringp json-data)
-                   (agent-log--try-parse-json json-data)
+                   (agent-transcript-parse-line json-data)
                  json-data))
          (sid (or (plist-get data :session_id)
                   (plist-get data :sessionId))))

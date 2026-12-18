@@ -34,7 +34,7 @@
 ;;
 ;; Integration is via :filter-return advice on `agent-log--render-entry',
 ;; which covers both the full-render path (`agent-log--render-to-file')
-;; and the live-update path (`agent-log--append-rendered-line').
+;; and the live-update path (`agent-log--update-last-turn').
 ;;
 ;; After loading this file, run M-x agent-log-redact-rebuild-all once to
 ;; re-render existing sessions through the redactor.  Use M-x

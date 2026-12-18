@@ -137,7 +137,7 @@ The core capabilities of @samp{agent-log.el} are:
 @item
 @strong{Lazy rendering}.  Sessions are rendered to @samp{.md} files on first access.  The package tracks JSONL file sizes in an index to avoid re-rendering files that have not changed (@ref{Sync and rendering, , Sync and rendering}).
 @item
-@strong{Live updates}.  For active sessions@comma{} a @code{file-notify} watcher detects JSONL changes and appends new entries to both the @samp{.md} file on disk and the open buffer in real time (@ref{Live updates, , Live updates}).
+@strong{Live updates}.  For active sessions@comma{} a @code{file-notify} watcher detects JSONL changes and brings both the @samp{.md} file on disk and the open buffer up to date (@ref{Live updates, , Live updates}).
 @item
 @strong{Outline navigation}.  Rendered buffers use @code{outline-minor-mode} for folding tool calls@comma{} thinking blocks@comma{} and tool results.  Dedicated keybindings jump between conversation turns (@ref{Navigation, , Navigation}).
 @item
@@ -150,7 +150,7 @@ The core capabilities of @samp{agent-log.el} are:
 @strong{Session resumption}.  You can resume any session directly in the coding agent from within the rendered buffer@comma{} provided the corresponding Emacs integration package is installed (e.g. @samp{claude-code} for Claude Code) (@ref{Session resumption, , Session resumption}).
 @end itemize
 
-The package requires Emacs 29.1 or later@comma{} @uref{https://jblevins.org/projects/markdown-mode/, markdown-mode} 2.6 or later@comma{} and @uref{https://github.com/magit/transient, transient} 0.13.3 or later.  The optional summary feature requires either @uref{https://github.com/karthink/gptel, gptel} or a logged-in Claude Code or Codex command-line tool (@ref{Summary generation (1), , Summary generation options}).  Session resumption for Claude Code sessions requires @uref{https://github.com/stevemolitor/claude-code.el, claude-code}; for Codex sessions it requires @uref{https://github.com/benthamite/codex.el, codex}.
+The package requires Emacs 29.1 or later@comma{} @uref{https://github.com/benthamite/agent-transcript, agent-transcript} 0.1.0 or later@comma{} @uref{https://jblevins.org/projects/markdown-mode/, markdown-mode} 2.6 or later@comma{} and @uref{https://github.com/magit/transient, transient} 0.13.3 or later.  The optional summary feature requires either @uref{https://github.com/karthink/gptel, gptel} or a logged-in Claude Code or Codex command-line tool (@ref{Summary generation (1), , Summary generation options}).  Session resumption for Claude Code sessions requires @uref{https://github.com/stevemolitor/claude-code.el, claude-code}; for Codex sessions it requires @uref{https://github.com/benthamite/codex.el, codex}.
 
 The development repository is on @uref{https://github.com/benthamite/agent-log, GitHub}.
 
@@ -165,7 +165,7 @@ The development repository is on @uref{https://github.com/benthamite/agent-log, 
 @node Manual installation
 @section Manual installation
 
-Clone the repository to a directory on your Emacs load path and add the following to your init file:
+Clone the repository and that of @samp{agent-transcript} to directories on your Emacs load path@comma{} and add the following to your init file:
 
 @lisp
 (require 'agent-log)
@@ -174,22 +174,30 @@ Clone the repository to a directory on your Emacs load path and add the followin
 @node Installation with use-package
 @section Installation with use-package
 
-If you use @code{use-package}@comma{} add one of the following snippets to your init file:
+If you use @code{use-package}@comma{} add one of the following snippets to your init file.  Each also installs @samp{agent-transcript}@comma{} which is not in a package archive:
 
 @lisp
 ;; with vc
+(use-package agent-transcript
+  :vc (:url "https://github.com/benthamite/agent-transcript"))
 (use-package agent-log
   :vc (:url "https://github.com/benthamite/agent-log"))
 
 ;; with elpaca
+(use-package agent-transcript
+  :ensure (:host github :repo "benthamite/agent-transcript"))
 (use-package agent-log
   :ensure (:host github :repo "benthamite/agent-log"))
 
 ;; with straight
+(use-package agent-transcript
+  :straight (:host github :repo "benthamite/agent-transcript"))
 (use-package agent-log
   :straight (:host github :repo "benthamite/agent-log"))
 
 ;; with quelpa
+(use-package agent-transcript
+  :quelpa (agent-transcript :fetcher github :repo "benthamite/agent-transcript"))
 (use-package agent-log
   :quelpa (agent-log :fetcher github :repo "benthamite/agent-log"))
 @end lisp
@@ -314,7 +322,7 @@ The user option @code{agent-log-slug-max-length} sets the maximum length of the 
 
 @vindex agent-log-live-update
 
-The user option @code{agent-log-live-update} controls whether the package watches the source JSONL file for changes when a rendered buffer is open.  When non-@code{nil} (the default)@comma{} a @code{file-notify} watcher detects new entries appended to the JSONL file and renders them into both the open buffer and the @samp{.md} file on disk.  This means you can have a rendered log open alongside an active coding agent session and see new turns appear as they happen.
+The user option @code{agent-log-live-update} controls whether the package watches the source JSONL file for changes when a rendered buffer is open.  When non-@code{nil} (the default)@comma{} a @code{file-notify} watcher detects what the JSONL file gets and renders it into both the open buffer and the @samp{.md} file on disk.  This means you can have a rendered log open alongside an active coding agent session and see new turns appear as they happen.  The result is the same as that of rendering the whole log again@comma{} and it goes on after the session's log is redacted or otherwise replaced (@ref{Live update mechanism, , Live update mechanism}).
 
 Set this to @code{nil} if you experience performance issues with file watching@comma{} or if you are on a system where @code{file-notify} is not reliable (e.g.@comma{} certain remote filesystems via TRAMP).
 
@@ -644,7 +652,7 @@ Redaction is applied at two layers:
 
 @enumerate
 @item
-@emph{Render-time} via @samp{:filter-return} advice on @code{agent-log--render-entry}@comma{} so every rendered entry passes through the redactor on its way to the Markdown file.  Covers both the full-render path (@code{agent-log--render-to-file}) and the live-update path (@code{agent-log--append-rendered-line}).
+@emph{Render-time} via @samp{:filter-return} advice on @code{agent-log--render-entry}@comma{} so every rendered entry passes through the redactor on its way to the Markdown file.  Covers both the full-render path (@code{agent-log--render-to-file}) and the live-update path (@code{agent-log--update-last-turn}).
 @item
 @emph{Source-level} via @code{agent-log-redact-scrub-jsonl}@comma{} which walks each .jsonl under @code{agent-log-redact-jsonl-roots} (Claude Code's @samp{~/.claude/projects/}@comma{} Codex's @samp{~/.codex/sessions/})@comma{} parses each line as JSON@comma{} and rewrites non-opaque string values through @code{agent-log-redact-text} atomically.  JSON object keys and values under @code{agent-log-redact-opaque-json-keys} are preserved unchanged.  Files modified within @code{agent-log-redact-active-session-seconds} are skipped to avoid racing with an active session.
 @end enumerate
@@ -876,7 +884,13 @@ The session header (the @samp{# Session: ...} line at the top of each rendered f
 @node Live update mechanism
 @section Live update mechanism
 
-When @code{agent-log-live-update} is non-@code{nil} and a rendered buffer is open@comma{} the package registers a @code{file-notify} watcher on the source JSONL file.  When the file grows@comma{} the watcher reads only the new bytes (from the previously recorded offset to the new file size)@comma{} handling incomplete UTF-8 sequences at chunk boundaries.  New complete lines are parsed and rendered incrementally@comma{} appended to both the buffer and the @samp{.md} file on disk.  Partial lines (those not terminated by a newline) are buffered and completed when the next chunk arrives.
+When @code{agent-log-live-update} is non-@code{nil} and a rendered buffer is open@comma{} the package registers a @code{file-notify} watcher on the source JSONL file.  It keeps two byte offsets into that file: where the last record shown ends@comma{} and where the last turn begins.  They are stored in the index with the rendered file@comma{} so a later session goes on from them.
+
+When the file changes@comma{} the package reads it from the start of the last turn@comma{} renders that turn again with whatever followed it@comma{} and replaces the old text of the turn@comma{} in the rendered file first and then in the buffer.  Only the lines that differ are written.  Rendering the turn again@comma{} rather than adding to it@comma{} is what keeps a turn whole when its records arrive one by one@comma{} as Codex writes them.  A record that is still being written is left until its line is complete.
+
+The old text of the turn must be what the buffer and the rendered file end with.  If it is not@comma{} for instance because secrets were redacted from the log or a rendering option changed@comma{} the whole log is rendered again in a background process@comma{} and updates go on from there.  If they still do not match after that@comma{} updates stop with a message; @samp{g} (@code{agent-log-refresh}) starts them again.
+
+The watcher survives the log being replaced by another file of the same name@comma{} as redaction does.  Whenever it starts@comma{} the package first adds what the log got in the meantime.
 
 @node Troubleshooting
 @chapter Troubleshooting
@@ -895,7 +909,7 @@ Ensure that @code{agent-log-directory} points to the correct configuration direc
 @node Rendered files not updating
 @section Rendered files not updating
 
-If a rendered file appears stale@comma{} press @samp{g} (@code{agent-log-refresh}) in the buffer to force a full re-render (@ref{Sync and rendering, , Sync and rendering}).  You can also delete the index file (@samp{_index.el} in the rendered directory) to force re-rendering of all ordinary sessions on next access.
+If a rendered file appears stale@comma{} press @samp{g} (@code{agent-log-refresh}) in the buffer to force a full re-render (@ref{Sync and rendering, , Sync and rendering}).  If the session goes on@comma{} this also starts live updates that had stopped.  You can also delete the index file (@samp{_index.el} in the rendered directory) to force re-rendering of all ordinary sessions on next access.
 
 @node Live updates not working
 @section Live updates not working

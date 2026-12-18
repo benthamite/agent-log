@@ -1,6 +1,7 @@
 EMACS ?= emacs
 ELPACA_REPOS := $(dir $(CURDIR))
 LOAD_PATH := -L $(CURDIR) \
+             -L $(ELPACA_REPOS)agent-transcript \
              -L $(ELPACA_REPOS)markdown-mode \
              -L $(ELPACA_REPOS)codex \
              -L $(ELPACA_REPOS)agent \

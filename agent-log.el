@@ -5,7 +5,7 @@
 ;; Author: Pablo Stafforini
 ;; URL: https://github.com/benthamite/agent-log
 ;; Version: 0.4.0
-;; Package-Requires: ((emacs "29.1") (markdown-mode "2.6") (transient "0.13.3"))
+;; Package-Requires: ((emacs "29.1") (agent-transcript "0.1.0") (markdown-mode "2.6") (transient "0.13.3"))
 ;; Keywords: tools
 
 ;; This file is NOT part of GNU Emacs.
@@ -50,6 +50,7 @@
 (require 'timer)
 (require 'markdown-mode)
 (require 'transient)
+(require 'agent-transcript)
 
 ;;;;; Soft dependency: gptel (for session summaries)
 
@@ -735,19 +736,24 @@ Set when a session is opened so that buffer-local operations
 (defvar-local agent-log--source-file nil
   "Path to the JSONL file being displayed.")
 
-(defvar-local agent-log--file-offset 0
-  "Byte offset into the JSONL file for incremental reads.")
+(defvar-local agent-log--file-offset nil
+  "Offset in the log just past the last record this buffer shows, in bytes.")
 
-(defvar-local agent-log--partial-line ""
-  "Leftover partial line from the last incremental read.")
+(defvar-local agent-log--turn-offset nil
+  "Offset in the log where the last turn this buffer shows starts, in bytes.
+Nil when it is not known: then the whole log must be rendered again
+before more can be added.")
 
-(defvar-local agent-log--partial-bytes nil
-  "Unibyte string of leftover bytes from an incomplete UTF-8 sequence.
-When a chunk boundary splits a multi-byte character, the trailing
-bytes are saved here and prepended to the next raw read.")
+(defvar-local agent-log--render-state nil
+  "State of the last whole render that a live update asked for, or nil.
+It is a list that stands for the render while that is under way, `done'
+once this buffer shows it, until an update has built on it, and `failed'
+when live updates have stopped.")
 
 (defvar-local agent-log--watcher nil
-  "File-notify descriptor for live updates.")
+  "The current watch on the log, as a list of its file-notify descriptor.
+Compare the list with `eq', not the descriptor: a new watch can get the
+number of an old one whose last event is still to come.")
 
 (defvar-local agent-log--session-project nil
   "Project name for the current session.")
@@ -914,12 +920,12 @@ has no first user text, parse the whole file."
   (let ((size (file-attribute-size (file-attributes file))))
     (or (when (and size (> size agent-log--metadata-head-bytes))
           (let* ((backend (or backend (agent-log--default-backend)))
-                 (entries (agent-log--parse-json-lines
-                           (agent-log--read-file-head-lines
-                            file agent-log--metadata-head-bytes)))
-                 (entries (if backend
-                              (agent-log--normalize-entries backend entries)
-                            entries)))
+                 (entries (agent-log--normalize
+                           (plist-get (agent-transcript-read
+                                       file #'list
+                                       :before agent-log--metadata-head-bytes)
+                                      :items)
+                           backend)))
             (when (and backend (agent-log--first-user-text backend entries))
               entries)))
         (agent-log--parse-and-normalize file backend))))
@@ -1097,16 +1103,17 @@ When CALLBACK is non-nil, call it with no arguments after the
 session has been checked.  Return the render process.
 
 This is automatic session-end work, so only a failure the user may need
-to act on reaches the echo area.  A render rejected because the session
-was still writing its log is expected while a session runs, and a later
-sync renders it, so it goes only to the *Messages* buffer."
+to act on reaches the echo area.  A render given up because the log was
+replaced meanwhile, or because a newer render of the session started, is
+made good by the next one, so it goes only to the *Messages* buffer."
   (agent-log--render-session-async
    session nil nil
    (lambda (err)
      (cond ((null err))
-           ((eq (car err) 'agent-log--source-changed)
-            (agent-log--log-quietly "agent-log: %s still writing; render deferred"
-                                    (car session)))
+           ((memq (car err) '(agent-log--source-changed
+                              agent-log--render-superseded))
+            (agent-log--log-quietly "agent-log: %s: %s; render deferred"
+                                    (car session) (error-message-string err)))
            (t (message "Failed to render %s: %s"
                        (car session) (error-message-string err))))
      (when callback (funcall callback)))))
@@ -1129,20 +1136,45 @@ need not act on, which would otherwise fill the echo area."
             (desired-path (agent-log--rendered-filepath sid meta))
             (backend (or (plist-get meta :backend)
                          (agent-log--default-backend)))
-            (csize (when entry (plist-get entry :jsonl-size)))
-            (jfile (plist-get meta :file))
-            (jsize (file-attribute-size (file-attributes jfile))))
+            (jfile (plist-get meta :file)))
        (and
         (stringp jfile)
         (file-readable-p jfile)
-        (not (and rpath
-                  (file-exists-p rpath)
-                  (agent-log--rendered-matches-session-p
-                   rpath sid backend jfile)
-                  (string= (expand-file-name rpath)
-                           (expand-file-name desired-path))
-                  csize jsize (= csize jsize))))))
+        (not (and (agent-log--rendered-current-p entry sid backend jfile)
+                  (agent-log--same-path-p rpath desired-path))))))
    sessions))
+
+(defun agent-log--rendered-current-p (entry session-id backend file)
+  "Return non-nil when the rendered file of index ENTRY is up to date.
+It must be that of SESSION-ID and BACKEND, and hold all of log FILE."
+  (let ((rendered (plist-get entry :file)))
+    (and rendered
+         (file-exists-p rendered)
+         (agent-log--rendered-matches-session-p
+          rendered session-id backend file)
+         (agent-log--rendered-whole-p entry file))))
+
+(defun agent-log--rendered-whole-p (entry file)
+  "Return non-nil when what index ENTRY describes holds all of log FILE.
+A record that is only part written does not count, or a log whose last
+line was cut off for good would be rendered again at every sync.  An
+entry without `:jsonl-turn' is from a version that stored the size of
+the log, so there only the size tells."
+  (let ((end (plist-get entry :jsonl-size))
+        (size (file-attribute-size (file-attributes file))))
+    (and end size
+         (or (= end size)
+             (and (< end size)
+                  (plist-member entry :jsonl-turn)
+                  (not (agent-log--record-after-p file end)))))))
+
+(defun agent-log--record-after-p (file offset)
+  "Return non-nil when log FILE holds a whole line after byte OFFSET."
+  (let (found)
+    (agent-transcript-map-lines file (lambda (&rest _) (setq found t))
+                                :start offset
+                                :continue-p (lambda () (not found)))
+    found))
 
 (defun agent-log--sync-next
     (remaining done total &optional callback error-callback
@@ -1179,7 +1211,14 @@ when non-nil, receives each successfully rendered session."
 
 (define-error 'agent-log--index-changed "Session index changed during rendering")
 
-(define-error 'agent-log--source-changed "Session source changed during rendering")
+(define-error 'agent-log--source-changed
+              "Session log was replaced during rendering")
+
+(define-error 'agent-log--render-superseded
+              "Session render superseded by a newer one")
+
+(define-error 'agent-log--summary-changed
+              "Session summary changed during rendering")
 
 (defun agent-log--render-session-async
     (session index defer-index-write callback)
@@ -1227,7 +1266,7 @@ or canonical rendered files."
              (condition-case err
                  (progn
                    (unless (eq token (gethash key agent-log--render-generations))
-                     (error "Session render superseded by a newer sync"))
+                     (signal 'agent-log--render-superseded nil))
                    (agent-log--publish-worker-render
                     process (cons (car session) metadata) state
                     worker-index directory render-index defer-index-write
@@ -1246,8 +1285,8 @@ or canonical rendered files."
       (condition-case err
           (progn
             (setq directory (make-temp-file "agent-log-render-" t)
-                  state (agent-log--render-source-state
-                         (plist-get metadata :file)))
+                  state (file-attribute-file-identifier
+                         (file-attributes (plist-get metadata :file))))
             (puthash key token agent-log--render-generations)
             (setq render-index (or index (make-hash-table :test #'equal))
                   index-state (agent-log--index-file-state)
@@ -1258,14 +1297,6 @@ or canonical rendered files."
                      (copy-tree (gethash (car session) render-index)) worker-index)
             (launch nil))
         (error (finish err))))))
-
-(defun agent-log--render-source-state (file)
-  "Return the size, modification time and identity of source FILE."
-  (let ((attributes (file-attributes file)))
-    (list (file-attribute-size attributes)
-          (file-attribute-modification-time attributes)
-          (file-attribute-inode-number attributes)
-          (file-attribute-device-number attributes))))
 
 (defun agent-log--render-worker-state-file
     (session index directory prepare-index &optional index-only)
@@ -1323,12 +1354,12 @@ that its summary still matches the current disk index."
           (cond
            (index-only
             (unless (equal summary (plist-get previous :summary))
-              (error "Session summary changed during rendering"))
+              (signal 'agent-log--summary-changed nil))
             (plist-get previous :render))
            (pending
             (agent-log--render-to-file
-             session-id (cdr session) nil index directory))
-           (t (cons (plist-get entry :file) (plist-get entry :jsonl-size))))))
+             session-id (cdr session) index directory))
+           (t (agent-log--render-fields entry)))))
     (when (and prepare-index pending)
       (agent-log--stage-render-index session-id render directory index))
     (list :ok t :render render :entry entry :summary summary
@@ -1338,15 +1369,16 @@ that its summary still matches the current disk index."
   "Stage INDEX with the update for SESSION-ID and RENDER under DIRECTORY."
   (let ((index (copy-hash-table index)))
     (puthash session-id (copy-tree (gethash session-id index)) index)
-    (agent-log--index-merge
-     index session-id (list :file (car render) :jsonl-size (cdr render)))
+    (agent-log--index-merge index session-id render)
     (let ((agent-log-rendered-directory directory))
       (agent-log--write-index index))))
 
 (defun agent-log--publish-worker-render
     (process session state worker-index directory index defer-index-write
              index-state)
-  "Publish PROCESS output for SESSION if its source still matches STATE.
+  "Publish PROCESS output for SESSION if its log is still the same file.
+STATE identifies the file it was when the worker started.  The log may
+have grown: the render says how far it goes, and the rest can follow.
 WORKER-INDEX is the summary snapshot used by the worker in DIRECTORY.
 INDEX and DEFER-INDEX-WRITE control publication of render index fields.
 INDEX-STATE is the disk index state captured before starting the worker."
@@ -1361,30 +1393,30 @@ INDEX-STATE is the disk index state captured before starting the worker."
     (unless (plist-get response :ok)
       (let ((err (plist-get response :error)))
         (signal (car err) (cdr err))))
-    (unless (and (consp result)
-                 (stringp (car result))
-                 (numberp (cdr result)))
+    (unless (and (stringp (plist-get result :file))
+                 (numberp (plist-get result :jsonl-size)))
       (error "Invalid render worker result"))
-    (unless (equal state
-                   (agent-log--render-source-state
-                    (plist-get (cdr session) :file)))
-      (signal 'agent-log--source-changed nil))
+    (let ((attributes (file-attributes (plist-get (cdr session) :file))))
+      (unless (and attributes
+                   (equal state (file-attribute-file-identifier attributes))
+                   (>= (file-attribute-size attributes)
+                       (plist-get result :jsonl-size)))
+        (signal 'agent-log--source-changed nil)))
     (when (and defer-index-write
                (not (equal
                      (agent-log--rendered-summary-text (car session) worker-index)
                      (agent-log--rendered-summary-text (car session)))))
-      (error "Session summary changed during rendering"))
+      (signal 'agent-log--summary-changed nil))
     (unless (or defer-index-write
                 (equal index-state (agent-log--index-file-state)))
       (signal 'agent-log--index-changed nil))
     (unless defer-index-write
       (puthash (car session) (plist-get response :entry) index))
     (if (plist-get response :skipped)
-        (car result)
+        (plist-get result :file)
       (agent-log--ensure-rendered
        (car session) (cdr session) index defer-index-write
-       (list (expand-file-name "rendered.md" directory)
-             (car result) (cdr result))
+       (cons (expand-file-name "rendered.md" directory) result)
        (unless defer-index-write (expand-file-name "_index.el" directory))))))
 
 (defun agent-log--render-worker-settings ()
@@ -1519,7 +1551,7 @@ Existing properties not in PROPS are preserved."
 (defun agent-log--commit-sync-index (working-index sessions &optional baseline)
   "Commit render properties for SESSIONS from WORKING-INDEX once.
 Merge into a fresh disk read so summaries written while rendering are
-preserved.  Only `:file' and `:jsonl-size' belong to archive sync.
+preserved.  Only `agent-log--render-fields' belong to archive sync.
 When BASELINE is non-nil, preserve render fields changed on disk since
 that snapshot, so a concurrent sync cannot lose its newer index entry."
   (when sessions
@@ -1528,25 +1560,29 @@ that snapshot, so a concurrent sync cannot lose its newer index entry."
       (dolist (session sessions)
         (let* ((session-id (car session))
                (entry (gethash session-id working-index))
-               (file (plist-get entry :file))
-               (jsonl-size (plist-get entry :jsonl-size)))
-          (when (and (stringp file) (numberp jsonl-size)
+               (render (agent-log--render-fields entry)))
+          (when (and (stringp (plist-get render :file))
+                     (numberp (plist-get render :jsonl-size))
                      (or (null baseline)
                          (equal
-                          (agent-log--render-index-fields
+                          (agent-log--render-fields
                            (gethash session-id baseline))
-                          (agent-log--render-index-fields
+                          (agent-log--render-fields
                            (gethash session-id fresh-index)))))
-            (agent-log--index-merge
-             fresh-index session-id
-             (list :file file :jsonl-size jsonl-size))
+            (agent-log--index-merge fresh-index session-id render)
             (setq changed t))))
       (when changed
         (agent-log--write-index fresh-index)))))
 
-(defun agent-log--render-index-fields (entry)
-  "Return the sync-owned fields of index ENTRY for comparison."
-  (list (plist-get entry :file) (plist-get entry :jsonl-size)))
+(defun agent-log--render-fields (entry)
+  "Return the fields of index ENTRY that describe its rendered file.
+They are `:file', its path; `:jsonl-size', the offset in the log just
+past the last record it holds; and `:jsonl-turn', the offset where its
+last turn starts, or nil when more records can change what comes before
+them.  An entry from an older version lacks the last."
+  (cl-loop for key in '(:file :jsonl-size :jsonl-turn)
+           when (plist-member entry key)
+           append (list key (plist-get entry key))))
 
 (defun agent-log--index-update-props (session-id props)
   "Atomically merge PROPS into the disk index entry for SESSION-ID.
@@ -1556,10 +1592,6 @@ ensuring concurrent operations do not clobber each other."
     (agent-log--index-merge index session-id props)
     (agent-log--write-index index)))
 
-(defun agent-log--index-update (session-id rendered-path jsonl-size)
-  "Update the index entry for SESSION-ID with RENDERED-PATH and JSONL-SIZE."
-  (agent-log--index-update-props
-   session-id (list :file rendered-path :jsonl-size jsonl-size)))
 
 ;;;;; Session one-liners
 
@@ -1646,11 +1678,10 @@ directory are left in place."
      (lambda (session-id entry)
        (when (agent-log--unknown-rendered-entry-p entry)
          (when-let* ((session (agent-log--session-from-id-fast session-id)))
-           (let ((result (agent-log--render-to-file session-id (cdr session))))
-             (agent-log--index-merge
-              index session-id
-              (list :file (car result) :jsonl-size (cdr result)))
-             (cl-incf count)))))
+           (agent-log--index-merge
+            index session-id
+            (agent-log--render-to-file session-id (cdr session)))
+           (cl-incf count))))
      index)
     (when (> count 0)
       (agent-log--write-index index))
@@ -1850,7 +1881,15 @@ and truncates to `agent-log-slug-max-length'."
     (if (string-empty-p slug) "untitled" slug)))
 
 (defun agent-log--rendered-filepath (session-id metadata)
-  "Compute the rendered .md filepath for a session.
+  "Return the path of the rendered file for SESSION-ID.
+METADATA is a plist.  Its :rendered-file, if any, is the answer, so that
+the file keeps its name; else its :timestamp, :project and :display make
+up the path."
+  (or (plist-get metadata :rendered-file)
+      (agent-log--canonical-filepath session-id metadata)))
+
+(defun agent-log--canonical-filepath (session-id metadata)
+  "Compute the rendered .md filepath for SESSION-ID.
 METADATA is a plist with :timestamp, :project, :display."
   (let* ((ts (plist-get metadata :timestamp))
          (date-str (if (numberp ts)
@@ -1899,8 +1938,8 @@ METADATA is a plist with :timestamp, :project, :display."
 (defun agent-log--render-front-matter
     (session-id jsonl-file jsonl-size &optional backend)
   "Generate front matter comments for a rendered file.
-SESSION-ID is the UUID, JSONL-FILE the source path,
-JSONL-SIZE the source file size in bytes, and BACKEND its backend."
+SESSION-ID is the UUID, JSONL-FILE the source path, JSONL-SIZE how many
+bytes of it are rendered, and BACKEND its backend."
   (format (concat "<!-- session: %s -->\n"
                   "<!-- backend: %s -->\n"
                   "<!-- source: %s -->\n"
@@ -1926,18 +1965,19 @@ Returns (:project SHORT-NAME :date DATE-STRING)."
           :date (or date "unknown"))))
 
 (defun agent-log--render-to-file
-    (session-id metadata &optional output-path index staging-directory)
-  "Render the JSONL for SESSION-ID to a Markdown file.
-METADATA is a plist with :file, :timestamp, :project, :display.
-If OUTPUT-PATH is given, write there; otherwise compute from METADATA.
+    (session-id metadata &optional index staging-directory)
+  "Render the log of SESSION-ID to a Markdown file.
+METADATA is a plist with :file, :timestamp, :project and :display, and
+with :rendered-file when the path is not to be computed from them.
 When INDEX is non-nil, reuse it for summary lookup.
 With STAGING-DIRECTORY, write rendered.md there but return the intended
 canonical path without modifying it.
-Returns (RENDERED-PATH . JSONL-SIZE)."
+Return a plist as `agent-log--render-fields' does."
   (let* ((jsonl-file (plist-get metadata :file))
          (backend (or (plist-get metadata :backend)
                       (agent-log--default-backend)))
-         (entries (agent-log--parse-and-normalize jsonl-file backend))
+         (log (agent-log--read-log jsonl-file))
+         (entries (agent-log--normalize (car log) backend))
          (parsed-metadata (agent-log--merge-render-metadata
                            (agent-log--metadata-from-entries
                             jsonl-file backend entries)
@@ -1945,18 +1985,14 @@ Returns (RENDERED-PATH . JSONL-SIZE)."
                             backend jsonl-file)))
          (effective-metadata (agent-log--merge-render-metadata
                               metadata parsed-metadata))
-         (conversation (if backend
-                           (agent-log--filter-conversation backend entries)
-                         entries))
-         (rendered-path (or output-path
-                            (agent-log--rendered-filepath
-                             session-id effective-metadata)))
+         (rendered-path (agent-log--rendered-filepath
+                         session-id effective-metadata))
          (write-path (if staging-directory
                          (expand-file-name "rendered.md" staging-directory)
                        rendered-path))
-         (jsonl-size (file-attribute-size (file-attributes jsonl-file)))
          (session-meta (agent-log--extract-session-metadata-from-entries
-                        entries)))
+                        entries))
+         (coding-system-for-write 'utf-8-unix))
     (when (and (file-exists-p rendered-path)
                (not (agent-log--rendered-owner-matches-p
                      rendered-path session-id backend)))
@@ -1965,7 +2001,7 @@ Returns (RENDERED-PATH . JSONL-SIZE)."
     (make-directory (file-name-directory write-path) t)
     (with-temp-file write-path
       (insert (agent-log--render-front-matter
-               session-id jsonl-file jsonl-size backend))
+               session-id jsonl-file (cdr log) backend))
       (let ((project (plist-get session-meta :project)))
         (when (equal project "unknown")
           (setq project (agent-log--short-project
@@ -1976,9 +2012,17 @@ Returns (RENDERED-PATH . JSONL-SIZE)."
       (when-let* ((summary
                    (agent-log--rendered-summary-text session-id index)))
         (insert summary))
-      (dolist (entry conversation)
-        (insert (agent-log--render-entry entry backend))))
-    (cons rendered-path jsonl-size)))
+      (insert (agent-log--render-entries entries backend)))
+    (list :file rendered-path
+          :jsonl-size (cdr log)
+          ;; Until there is a message, the header and the name of the file
+          ;; depend on what comes next.
+          :jsonl-turn (and (agent-log--find-first-message entries)
+                           (agent-log--last-turn-start entries)))))
+
+(defun agent-log--last-turn-start (entries)
+  "Return the offset where the last of normalized ENTRIES starts in its log."
+  (plist-get (car (last entries)) :log-start))
 
 (defun agent-log--rendered-summary-text (session-id &optional index)
   "Return rendered summary Markdown for SESSION-ID, or nil.
@@ -2000,91 +2044,73 @@ METADATA is a plist with :file, :timestamp, :project, :display.
 When INDEX is non-nil, use and update that hash table.  When
 DEFER-INDEX-WRITE is non-nil, merge into INDEX without writing it;
 archive sync commits the shared index once at the end.
-PREPARED-RENDER, when non-nil, is a (STAGED-PATH CANONICAL-PATH SIZE) list
-to publish instead of parsing and rendering in this Emacs.
+PREPARED-RENDER, when non-nil, is a render to publish instead of parsing
+and rendering in this Emacs: a cons of the path where it is staged and a
+plist as `agent-log--render-fields' returns it.
 PREPARED-INDEX is an optional staged index file to publish without
 serializing the full index in this Emacs.
 Returns the path to the rendered file."
   (let* ((index (or index (agent-log--read-index)))
          (index-entry (gethash session-id index))
-         (rendered-path (when index-entry (plist-get index-entry :file)))
+         (rendered-path (plist-get index-entry :file))
          (desired-path (if prepared-render
-                           (nth 1 prepared-render)
+                           (plist-get (cdr prepared-render) :file)
                          (agent-log--rendered-filepath session-id metadata)))
-         (cached-size (when index-entry (plist-get index-entry :jsonl-size)))
          (jsonl-file (plist-get metadata :file))
-         (current-size (file-attribute-size (file-attributes jsonl-file)))
          (backend (or (plist-get metadata :backend)
-                      (agent-log--default-backend))))
+                      (agent-log--default-backend)))
+         (current (agent-log--rendered-current-p
+                   index-entry session-id backend jsonl-file)))
     (when (and (file-exists-p desired-path)
                (not (agent-log--rendered-owner-matches-p
                      desired-path session-id backend)))
       (error "Canonical rendered path belongs to another session: %s"
              desired-path))
-    (if (and rendered-path
-             (file-exists-p rendered-path)
-             (agent-log--rendered-matches-session-p
-              rendered-path session-id backend jsonl-file)
-             (string= (expand-file-name rendered-path)
-                      (expand-file-name desired-path))
-             cached-size current-size
-             (= cached-size current-size))
+    (if (and current (agent-log--same-path-p rendered-path desired-path))
         rendered-path
       (let* ((live-buffers (agent-log--rendered-live-buffers
                             session-id rendered-path desired-path))
-             (can-move
-              (and rendered-path
-                   (file-exists-p rendered-path)
-                   (agent-log--path-under-directory-p
-                    rendered-path agent-log-rendered-directory)
-                   cached-size current-size
-                   (= cached-size current-size)
-                   (agent-log--rendered-matches-session-p
-                    rendered-path session-id backend jsonl-file)))
+             (can-move (and current
+                            (agent-log--path-under-directory-p
+                             rendered-path agent-log-rendered-directory)))
              (result
-              (if can-move
-                  (progn
-                    (make-directory (file-name-directory desired-path) t)
-                    (unless (string= (expand-file-name rendered-path)
-                                     (expand-file-name desired-path))
-                      ;; Keep the indexed, size-matched artifact as the
-                      ;; authority.  Copy before changing the index so a
-                      ;; later failure can only leave an extra copy.
-                      (copy-file rendered-path desired-path t t t t))
-                    (cons desired-path current-size))
-                (if prepared-render
-                    (progn
-                      (make-directory (file-name-directory desired-path) t)
-                      (copy-file (car prepared-render) desired-path t)
-                      (cons desired-path (nth 2 prepared-render)))
-                  (agent-log--render-to-file
-                   session-id metadata nil index)))))
+              (cond
+               (can-move
+                (make-directory (file-name-directory desired-path) t)
+                ;; Keep the indexed, up-to-date artifact as the authority.
+                ;; Copy before changing the index so a later failure can
+                ;; only leave an extra copy.
+                (copy-file rendered-path desired-path t t t t)
+                (plist-put (agent-log--render-fields index-entry)
+                           :file desired-path))
+               (prepared-render
+                (make-directory (file-name-directory desired-path) t)
+                (copy-file (car prepared-render) desired-path t)
+                (cdr prepared-render))
+               (t (agent-log--render-to-file session-id metadata index)))))
         (if defer-index-write
-            (agent-log--index-merge
-             index session-id
-             (list :file (car result) :jsonl-size (cdr result)))
+            (agent-log--index-merge index session-id result)
           (if prepared-index
               (agent-log--publish-render-index
                prepared-index index session-id result)
-            (agent-log--index-update-props
-             session-id (list :file (car result) :jsonl-size (cdr result)))))
+            (agent-log--index-update-props session-id result)))
         (dolist (buffer live-buffers)
           (with-current-buffer buffer
             (agent-log--retarget-rendered-buffer metadata result)))
         (when (and rendered-path
                    (file-exists-p rendered-path)
-                   (not (string= (expand-file-name rendered-path)
-                                 (expand-file-name (car result))))
+                   (not (agent-log--same-path-p rendered-path
+                                                (plist-get result :file)))
                    (agent-log--path-under-directory-p
                     rendered-path agent-log-rendered-directory)
                    (agent-log--rendered-matches-session-p
                     rendered-path session-id backend jsonl-file))
           (agent-log--trash-rendered-file rendered-path))
-        (car result)))))
+        (plist-get result :file)))))
 
 (defun agent-log--publish-render-index (file index session-id render)
   "Publish staged index FILE and update cached INDEX for SESSION-ID.
-RENDER is the canonical rendered path and source size."
+RENDER is a plist as `agent-log--render-fields' returns it."
   (make-directory agent-log-rendered-directory t)
   (let* ((cache (and (equal agent-log--index-cache-state
                                   (agent-log--index-file-state))
@@ -2097,11 +2123,9 @@ RENDER is the canonical rendered path and source size."
         (progn
           (copy-file file temporary t)
           (rename-file temporary target t)
-          (agent-log--index-merge
-           index session-id (list :file (car render) :jsonl-size (cdr render)))
+          (agent-log--index-merge index session-id render)
           (when cache
-            (agent-log--index-merge
-             cache session-id (list :file (car render) :jsonl-size (cdr render))))
+            (agent-log--index-merge cache session-id render))
           (setq agent-log--index-cache cache
                 agent-log--index-cache-state (and cache (agent-log--index-file-state))))
       (when (file-exists-p temporary)
@@ -2123,45 +2147,51 @@ Reject modified buffers before rendering can replace their contents."
           (push buffer buffers))))
     buffers))
 
-(defun agent-log--retarget-rendered-buffer (metadata result)
-  "Update the current live rendered buffer after rendering METADATA.
-RESULT contains the rendered path and source byte size.  Move the file
-association and source watcher together so updates cannot recreate an
-obsolete rendered path."
-  (let ((watching agent-log--watcher)
-        (path (car result))
-        (same-offset (and (agent-log--same-path-p
-                           agent-log--source-file (plist-get metadata :file))
-                          (equal agent-log--file-offset (cdr result))))
-        (inhibit-read-only t))
-    (when watching
-      (file-notify-rm-watch agent-log--watcher)
-      (setq agent-log--watcher nil))
-    (save-restriction
-      (widen)
-      (let ((contents (with-temp-buffer
-                        (insert-file-contents path)
-                        (buffer-string)))
-            (position (point)))
-        (let ((change-major-mode-with-file-name nil))
-          (set-visited-file-name path t))
-        (erase-buffer)
-        (insert contents)
-        (goto-char (min position (point-max))))
-      (setq agent-log--rendered-file path
-            agent-log--source-file (plist-get metadata :file)
-            agent-log--session-project (plist-get metadata :project)
-            agent-log--backend (or (plist-get metadata :backend)
-                                   (agent-log--default-backend))
-            agent-log--file-offset (cdr result))
-      (unless same-offset
-        (setq agent-log--partial-line ""
-              agent-log--partial-bytes nil))
-      (set-visited-file-modtime)
-      (set-buffer-modified-p nil)
-      (agent-log--collapse-as-configured))
+(defun agent-log--retarget-rendered-buffer (metadata render)
+  "Make the current buffer show RENDER of the session METADATA describes.
+RENDER is a plist as `agent-log--render-fields' returns it.  Move the
+file association and source watcher together so updates cannot recreate
+an obsolete rendered path."
+  (let ((watching agent-log--watcher))
+    (agent-log--stop-watcher)
+    (setq agent-log--source-file (plist-get metadata :file)
+          agent-log--session-project (plist-get metadata :project)
+          agent-log--backend (or (plist-get metadata :backend)
+                                 (agent-log--default-backend)))
+    (agent-log--load-render render)
+    (when agent-log--render-state
+      (setq agent-log--render-state 'done))
     (when watching
       (agent-log--start-watcher))))
+
+(defun agent-log--load-render (render)
+  "Replace the text of the current buffer with the file RENDER describes.
+RENDER is a plist as `agent-log--render-fields' returns it.  Point stays
+where it was, or at the end if it was there."
+  (let ((file (plist-get render :file))
+        (inhibit-read-only t)
+        (at-end (= (point) (point-max))))
+    (save-restriction
+      (widen)
+      (unless (agent-log--same-path-p buffer-file-name file)
+        (let ((change-major-mode-with-file-name nil))
+          (set-visited-file-name file t)))
+      (set-visited-file-modtime)
+      (let ((coding-system-for-read 'utf-8-unix))
+        (insert-file-contents file nil nil nil t))
+      (when at-end
+        (goto-char (point-max)))
+      (set-visited-file-modtime)
+      (set-buffer-modified-p nil)
+      (setq agent-log--rendered-file file)
+      (agent-log--set-offsets render)
+      (agent-log--collapse-as-configured))))
+
+(defun agent-log--set-offsets (render)
+  "Set how much of its log the current buffer shows, as RENDER says.
+RENDER is a plist as `agent-log--render-fields' returns it."
+  (setq agent-log--file-offset (plist-get render :jsonl-size)
+        agent-log--turn-offset (plist-get render :jsonl-turn)))
 
 (defun agent-log--rendered-front-matter (file)
   "Return Agent Log front matter from rendered Markdown FILE.
@@ -2266,8 +2296,12 @@ SESSION-ID, BACKEND, and SOURCE-FILE together define that identity."
   "Open the rendered .md file for SESSION-ID.
 METADATA is a plist with :file, :timestamp, :project, :display."
   (let* ((rendered-path (agent-log--ensure-rendered session-id metadata))
-         (buf (find-file-noselect rendered-path)))
+         (render (gethash session-id (agent-log--read-index)))
+         (buf (or (find-buffer-visiting rendered-path)
+                  (let ((coding-system-for-read 'utf-8-unix))
+                    (find-file-noselect rendered-path)))))
     (with-current-buffer buf
+      (agent-log--stop-watcher)
       (agent-log--activate-mode)
       (setq agent-log--source-file (plist-get metadata :file)
             agent-log--session-id session-id
@@ -2275,18 +2309,16 @@ METADATA is a plist with :file, :timestamp, :project, :display."
             agent-log--session-project (plist-get metadata :project)
             agent-log--backend (or (plist-get metadata :backend)
                                    (agent-log--default-backend)))
-      (agent-log--record-offset)
-      (when (and agent-log-live-update (not agent-log--watcher))
-        (agent-log--start-watcher))
-      (agent-log--collapse-as-configured)
+      (if (not (verify-visited-file-modtime))
+          (agent-log--load-render render)
+        (agent-log--set-offsets render)
+        (agent-log--collapse-as-configured))
       (agent-log--maybe-insert-summary session-id)
       (goto-char (point-min))
-      (set-buffer-modified-p nil))
+      (set-buffer-modified-p nil)
+      (when agent-log-live-update
+        (agent-log--start-watcher)))
     (pop-to-buffer buf)))
-
-(defun agent-log--append-to-file (file text)
-  "Append TEXT to FILE on disk."
-  (write-region text nil file t 'quiet))
 
 ;;;;; Session browser
 
@@ -2601,53 +2633,37 @@ when the other cons yields the same suffix at the same DEPTH."
       (format-time-string "%Y-%m-%d %H:%M" (seconds-to-time (/ ms 1000.0)))
     "unknown"))
 
-;;;;; JSONL parsing
+;;;;; Reading logs
 
-(defun agent-log--parse-jsonl-file (file)
-  "Parse FILE as JSONL, returning a list of plists.
-Malformed lines are silently skipped."
-  (agent-log--parse-json-lines (agent-log--read-file-lines file)))
-
-(defun agent-log--parse-json-lines (lines)
-  "Parse LINES as JSON, returning a list of plists.
-Malformed lines are silently skipped."
-  (delq nil
-        (mapcar (lambda (line)
-                  (condition-case nil
-                      (agent-log--parse-json-line line)
-                    (error nil)))
-                lines)))
+(defun agent-log--read-log (file &optional start)
+  "Read the records of log FILE from byte offset START, or all of them.
+Return a cons of the records and the offset just past the last line,
+where reading can go on.  Each record is a plist with `:log-start' and
+`:log-end' added, the offsets where it starts and where the next line
+does.  Lines that are not JSON objects are skipped."
+  (let* ((records nil)
+         (end (agent-transcript-map-lines
+               file
+               (lambda (line from to)
+                 (when-let* ((record (agent-transcript-parse-line line)))
+                   (push (append (list :log-start from :log-end to) record)
+                         records)))
+               :start start)))
+    (cons (nreverse records) end)))
 
 (defun agent-log--parse-and-normalize (file &optional backend)
-  "Parse FILE as JSONL and normalize entries using BACKEND.
-When BACKEND is nil, uses `agent-log--default-backend'.
-Normalization converts backend-specific formats to the canonical
-agent-log format (e.g. Codex envelopes to flat entries)."
-  (let ((entries (agent-log--parse-jsonl-file file))
-        (backend (or backend (agent-log--default-backend))))
-    (if backend
-        (agent-log--normalize-entries backend entries)
-      entries)))
+  "Return the records of log FILE as BACKEND normalizes them.
+When BACKEND is nil, use `agent-log--default-backend'."
+  (agent-log--normalize (car (agent-log--read-log file))
+                        (or backend (agent-log--default-backend))))
 
-(defun agent-log--read-file-lines (file)
-  "Read FILE and return a list of non-empty lines."
-  (with-temp-buffer
-    (insert-file-contents file)
-    (split-string (buffer-string) "\n" t)))
-
-(defun agent-log--read-file-head-lines (file bytes)
-  "Return the complete non-empty lines in the first BYTES of FILE.
-A line cut off at BYTES is dropped."
-  (with-temp-buffer
-    (insert-file-contents file nil 0 bytes)
-    (goto-char (point-max))
-    (when (search-backward "\n" nil t)
-      (delete-region (point) (point-max)))
-    (split-string (buffer-string) "\n" t)))
-
-(defun agent-log--parse-json-line (line)
-  "Parse a single JSON LINE into a plist."
-  (json-parse-string line :object-type 'plist :array-type 'list))
+(defun agent-log--normalize (records backend)
+  "Return RECORDS in the canonical agent-log format.
+BACKEND converts them, as it does Codex envelopes to flat entries.  When
+it is nil, return them as they are."
+  (if backend
+      (agent-log--normalize-entries backend records)
+    records))
 
 ;;;;; Entry helpers
 
@@ -2673,30 +2689,14 @@ turns yet."
 
 ;;;;; Rendering
 
-(defun agent-log--render-full ()
-  "Render the full JSONL file into the current buffer."
-  (let* ((backend agent-log--backend)
-         (entries (agent-log--parse-and-normalize agent-log--source-file backend))
-         (conversation (if backend
-                           (agent-log--filter-conversation backend entries)
-                         entries)))
-    (when backend
-      (agent-log--extract-session-metadata backend entries))
-    (let ((inhibit-read-only t))
-      (erase-buffer)
-      (insert (agent-log--render-header))
-      (dolist (entry conversation)
-        (insert (agent-log--render-entry entry backend)))
-      (agent-log--record-offset)
-      (goto-char (point-min))
-      (agent-log--collapse-as-configured))))
-
-(defun agent-log--render-header ()
-  "Return the Markdown header for the session."
-  (let ((project (agent-log--short-project
-                  (or agent-log--session-project "")))
-        (date (or agent-log--session-date "unknown")))
-    (format "# Session: %s — %s\n\n" project date)))
+(defun agent-log--render-entries (entries backend)
+  "Return the Markdown for the conversation turns among ENTRIES.
+ENTRIES are normalized, and BACKEND is the one they come from, or nil."
+  (mapconcat (lambda (entry) (agent-log--render-entry entry backend))
+             (if backend
+                 (agent-log--filter-conversation backend entries)
+               entries)
+             ""))
 
 (defun agent-log--render-entry (entry &optional backend)
   "Render a single conversation ENTRY to a Markdown string.
@@ -2934,152 +2934,234 @@ COLLECTION is a list of strings or an alist of (string . value)."
   (- (match-end 0) (match-beginning 0) 1))
 
 (defun agent-log--cleanup ()
-  "Clean up file watcher and update index when buffer is killed."
-  (when agent-log--watcher
-    (file-notify-rm-watch agent-log--watcher)
-    (setq agent-log--watcher nil))
-  (when (and agent-log--session-id agent-log--rendered-file agent-log--source-file)
-    (let ((final-size (file-attribute-size
-                       (file-attributes agent-log--source-file))))
-      (when final-size
-        (agent-log--index-update agent-log--session-id
-                                  agent-log--rendered-file
-                                  final-size)))))
+  "Stop watching the log, and index what the rendered file holds of it."
+  (agent-log--stop-watcher)
+  (when (and agent-log--session-id agent-log--rendered-file
+             agent-log--file-offset)
+    (let ((entry (gethash agent-log--session-id (agent-log--read-index)))
+          (render (list :file agent-log--rendered-file
+                        :jsonl-size agent-log--file-offset
+                        :jsonl-turn agent-log--turn-offset)))
+      (unless (cl-loop for (key value) on render by #'cddr
+                       always (equal value (plist-get entry key)))
+        (agent-log--index-update-props agent-log--session-id render)))))
 
 ;;;;; Live updates
 
-(defun agent-log--record-offset ()
-  "Record the current byte size of the source file."
-  (when agent-log--source-file
-    (setq agent-log--file-offset
-          (file-attribute-size (file-attributes agent-log--source-file)))))
+;; A buffer and its rendered file show the log up to
+;; `agent-log--file-offset'.  What the log gets after that can still belong
+;; to the last turn, since Codex writes a turn in many records.  So an
+;; update renders that turn again, from `agent-log--turn-offset' on, and
+;; puts it in place of what was there.  It first checks that the buffer and
+;; the file end as the last update left them.  If they do not, because the
+;; log was rewritten or the settings changed, the whole log is rendered
+;; again, in another process.
 
 (defun agent-log--start-watcher ()
-  "Start watching the JSONL file for change events."
-  (setq agent-log--watcher
-        (file-notify-add-watch
-         agent-log--source-file '(change)
-         (let ((buf (current-buffer)))
-           (lambda (_event)
-             (when (buffer-live-p buf)
-               (with-current-buffer buf
-                 (agent-log--handle-file-change))))))))
+  "Watch the log for changes, and add what it got before the watch began."
+  (agent-log--stop-watcher)
+  (let ((buffer (current-buffer))
+        (watcher (list nil)))
+    (setcar watcher
+            (file-notify-add-watch
+             agent-log--source-file '(change)
+             (lambda (event)
+               (when (buffer-live-p buffer)
+                 (with-current-buffer buffer
+                   (agent-log--handle-watch-event watcher (cadr event)))))))
+    (setq agent-log--watcher watcher))
+  (agent-log--handle-file-change))
+
+(defun agent-log--stop-watcher ()
+  "Stop watching the log, if it is being watched."
+  (when-let* ((watcher agent-log--watcher))
+    (setq agent-log--watcher nil)
+    (file-notify-rm-watch (car watcher))))
+
+(defun agent-log--handle-watch-event (watcher action)
+  "Act on file notification ACTION about the log, which came from WATCHER.
+Ignore it unless WATCHER is the current one.  A watch ends when another
+file takes the log's name, as happens when secrets are redacted from it.
+Then watch the new file, and give up what was known about updating from
+the old one."
+  (when (eq watcher agent-log--watcher)
+    (pcase action
+      ;; `stopped' follows these.
+      ((or 'deleted 'renamed))
+      ('stopped
+       (setq agent-log--watcher nil)
+       (when (file-exists-p agent-log--source-file)
+         (unless (consp agent-log--render-state)
+           (setq agent-log--render-state nil))
+         (agent-log--start-watcher)))
+      (_ (agent-log--handle-file-change)))))
 
 (defun agent-log--handle-file-change ()
-  "Handle a change notification on the JSONL file."
+  "Add what the log got to the current buffer and its rendered file."
   (when (and agent-log--source-file
+             agent-log--file-offset
+             (memq agent-log--render-state '(nil done))
              (file-exists-p agent-log--source-file))
-    (let* ((new-size (file-attribute-size
-                      (file-attributes agent-log--source-file)))
-           (at-end (>= (point) (point-max))))
-      (when (and new-size (> new-size agent-log--file-offset))
-        (condition-case err
-            (let ((new-text (agent-log--read-bytes-from
-                             agent-log--source-file
-                             agent-log--file-offset new-size)))
-              (setq agent-log--file-offset new-size)
-              (agent-log--process-incremental-text new-text at-end))
-          (error
-           (message "agent-log: error reading incremental update: %s"
-                    (error-message-string err))))))))
+    (condition-case err
+        (agent-log--catch-up)
+      (error
+       (message "agent-log: error reading incremental update: %s"
+                (error-message-string err))))))
 
-(defun agent-log--incomplete-utf8-tail-length (unibyte-str)
-  "Return the number of trailing bytes that form an incomplete UTF-8 sequence.
-UNIBYTE-STR is a unibyte string.  Returns 0 if the string ends on
-a complete character boundary."
-  (let* ((len (length unibyte-str))
-         (i (1- len)))
-    (if (< len 1)
-        0
-      ;; Walk backward past continuation bytes (10xxxxxx).
-      (while (and (>= i (max 0 (- len 4)))
-                  (= (logand (aref unibyte-str i) #xC0) #x80))
-        (cl-decf i))
-      (if (< i 0)
-          ;; All bytes are continuations — all are leftover.
-          ;; Cap at 3: a UTF-8 char is at most 4 bytes (1 lead + 3 continuation).
-          (min len 3)
-        (let* ((lead (aref unibyte-str i))
-               (expected (cond
-                          ((< lead #x80) 1)        ; 0xxxxxxx — ASCII
-                          ((< lead #xC0) 1)        ; unexpected continuation
-                          ((< lead #xE0) 2)        ; 110xxxxx
-                          ((< lead #xF0) 3)        ; 1110xxxx
-                          ((< lead #xF8) 4)        ; 11110xxx
-                          (t 1)))                   ; invalid
-               (available (- len i)))
-          (if (< available expected)
-              available
-            0))))))
+(defun agent-log--catch-up ()
+  "Add what the log got, or render it again if that cannot be done.
+Render again only once: when an update cannot build on the new render
+either, say so and stop, rather than start over at every change."
+  (cond ((= agent-log--file-offset
+            (file-attribute-size (file-attributes agent-log--source-file))))
+        ((null agent-log--turn-offset)
+         ;; A record still being written would otherwise cause a render each
+         ;; time it grew.
+         (unless (agent-log--rendered-whole-p
+                  (list :jsonl-size agent-log--file-offset :jsonl-turn nil)
+                  agent-log--source-file)
+           (agent-log--render-again)))
+        ((agent-log--update-last-turn) (setq agent-log--render-state nil))
+        ((eq agent-log--render-state 'done)
+         (agent-log--stop-updates "its text does not match the log"))
+        (t (agent-log--render-again))))
 
-(defun agent-log--read-bytes-from (file start end)
-  "Read bytes from FILE between START and END offsets.
-Handles incomplete UTF-8 sequences at chunk boundaries by saving
-trailing partial bytes in `agent-log--partial-bytes' and
-prepending any previously saved bytes."
-  (let ((saved-partial agent-log--partial-bytes)
-        result new-partial)
-    (with-temp-buffer
-      (set-buffer-multibyte nil)
-      (when saved-partial
-        (insert saved-partial))
-      (let ((coding-system-for-read 'raw-text))
-        (insert-file-contents file nil start end))
-      (let ((tail (agent-log--incomplete-utf8-tail-length
-                   (buffer-substring-no-properties (point-min) (point-max)))))
-        (if (> tail 0)
-            (progn
-              (setq new-partial
-                    (buffer-substring-no-properties (- (point-max) tail) (point-max)))
-              (delete-region (- (point-max) tail) (point-max)))
-          (setq new-partial nil))
-        (setq result (decode-coding-region (point-min) (point-max) 'utf-8 t))))
-    (setq agent-log--partial-bytes new-partial)
-    result))
+(defun agent-log--update-last-turn ()
+  "Render the last turn again, with what the log got after it.
+Return nil, having changed nothing, when the log, the buffer or the
+rendered file is not as the last update left it."
+  (pcase-let* ((backend agent-log--backend)
+               (end agent-log--file-offset)
+               (`(,records . ,new-end) (agent-log--read-log
+                                        agent-log--source-file
+                                        agent-log--turn-offset))
+               (shown (seq-take-while
+                       (lambda (record) (< (plist-get record :log-start) end))
+                       records))
+               (entries (agent-log--normalize records backend)))
+    (when (and shown
+               (= (plist-get (car shown) :log-start) agent-log--turn-offset)
+               ;; The last record may have got its newline only now.
+               (<= (plist-get (car (last shown)) :log-end) (1+ end))
+               (agent-log--replace-tail
+                (agent-log--render-entries
+                 (agent-log--normalize shown backend) backend)
+                (agent-log--render-entries entries backend)))
+      (setq agent-log--file-offset new-end
+            agent-log--turn-offset (agent-log--last-turn-start entries))
+      t)))
 
-(defun agent-log--process-incremental-text (text at-end)
-  "Parse new TEXT from the JSONL file and append rendered entries.
-If AT-END is non-nil, scroll to show new content."
-  (let* ((combined (concat agent-log--partial-line text))
-         (lines (split-string combined "\n")))
-    (setq agent-log--partial-line (car (last lines)))
-    (let ((complete-lines (butlast lines)))
-      (dolist (line complete-lines)
-        (unless (string-empty-p line)
-          (agent-log--append-rendered-line line))))
+(defun agent-log--replace-tail (old new)
+  "Put NEW in place of OLD at the end of the rendered file and the buffer.
+Write only from the first line where they differ.  Return nil, having
+changed nothing, when the file or the buffer does not end in OLD."
+  (or (equal old new)
+      (save-restriction
+        (widen)
+        (let ((start (- (point-max) (length old)))
+              (kept (agent-log--shared-lines old new)))
+          (when (and (>= start (point-min))
+                     (equal old (buffer-substring-no-properties
+                                 start (point-max)))
+                     (agent-log--replace-file-tail old new kept))
+            (agent-log--replace-buffer-tail (+ start kept)
+                                            (substring new kept))
+            t)))))
+
+(defun agent-log--shared-lines (old new)
+  "Return the length of the whole lines with which both OLD and NEW start."
+  (let ((shared (compare-strings old nil nil new nil nil)))
+    (cond ((eq shared t) (length old))
+          ((= (1- (abs shared)) (length old)) (length old))
+          ((cl-position ?\n old :end (1- (abs shared)) :from-end t)
+           (1+ (cl-position ?\n old :end (1- (abs shared)) :from-end t)))
+          (t 0))))
+
+(defun agent-log--replace-file-tail (old new kept)
+  "Put NEW in place of OLD at the end of the rendered file.
+Leave the first KEPT characters, which they share, as they are.  Return
+nil, having changed nothing, when the file does not end in OLD."
+  (let* ((file agent-log--rendered-file)
+         (size (file-attribute-size (file-attributes file)))
+         (old-bytes (encode-coding-string old 'utf-8-unix))
+         (start (- size (length old-bytes)))
+         (from (+ start (length (encode-coding-string (substring old 0 kept)
+                                                      'utf-8-unix))))
+         (bytes (encode-coding-string (substring new kept) 'utf-8-unix)))
+    (when (and (>= start 0)
+               ;; Writing cannot make a file shorter.
+               (>= (+ from (length bytes)) size)
+               (equal old-bytes
+                      (with-temp-buffer
+                        (set-buffer-multibyte nil)
+                        (insert-file-contents-literally file nil start size)
+                        (buffer-string))))
+      (let ((coding-system-for-write 'no-conversion)
+            (create-lockfiles nil))
+        ;; The check above is the one that counts, so that Emacs need not
+        ;; ask about a file that changed behind its buffer.
+        (set-visited-file-modtime)
+        (write-region bytes nil file from 'quiet)
+        (set-visited-file-modtime))
+      t)))
+
+(defun agent-log--replace-buffer-tail (from text)
+  "Put TEXT in place of what follows position FROM in the buffer.
+Point stays where it was, or at the end if it was there."
+  (let ((inhibit-read-only t)
+        (at-end (= (point) (point-max))))
+    (save-excursion
+      (delete-region from (point-max))
+      (goto-char from)
+      (insert text)
+      (agent-log--show-added from))
     (when at-end
-      (goto-char (point-max)))))
+      (goto-char (point-max)))
+    (set-buffer-modified-p nil)))
 
-(defun agent-log--append-rendered-line (line)
-  "Parse LINE as JSON and append its rendering if it is a conversation entry.
-Appends to both the buffer and the rendered .md file on disk.
-For backends that use an envelope format (e.g. Codex), normalizes the
-single entry before checking whether it is a conversation entry."
-  (when-let* ((raw (agent-log--try-parse-json line))
-              (backend agent-log--backend))
-    ;; Normalize: for enveloped formats, convert the single entry.
-    ;; The result is a list; for flat formats (Claude), wrap the raw entry.
-    (let ((normalized (agent-log--normalize-entries backend (list raw))))
-      (dolist (entry normalized)
-        (when (agent-log--conversation-entry-p backend entry)
-          (let ((rendered (agent-log--render-entry entry backend))
-                (inhibit-read-only t))
-            (when agent-log--rendered-file
-              (agent-log--append-to-file agent-log--rendered-file rendered))
-            ;; Sync modtime BEFORE buffer insert to prevent the
-            ;; supersession check in `prepare_to_modify_buffer'.
-            (when buffer-file-name
-              (set-visited-file-modtime))
-            (save-excursion
-              (goto-char (point-max))
-              (insert rendered)
-              (agent-log--collapse-region
-               (- (point-max) (length rendered)) (point-max)))
-            (set-buffer-modified-p nil)))))))
+(defun agent-log--render-again ()
+  "Render the whole log of the current buffer again, in another process."
+  (let ((buffer (current-buffer))
+        (run (list 'running)))
+    (setq agent-log--render-state run)
+    (agent-log--render-session-async
+     (cons agent-log--session-id (agent-log--buffer-metadata)) nil nil
+     (lambda (err)
+       (when (buffer-live-p buffer)
+         (with-current-buffer buffer
+           ;; Not so when this buffer shows the render already.
+           (when (eq agent-log--render-state run)
+             (agent-log--finish-render-again err))))))))
 
-(defun agent-log--try-parse-json (line)
-  "Parse LINE as JSON, returning nil if it is not valid JSON."
-  (ignore-errors (agent-log--parse-json-line line)))
+(defun agent-log--finish-render-again (err)
+  "Go on updating after a whole render that did not reach this buffer.
+ERR says why, or is nil when the rendered file was up to date already."
+  (setq agent-log--render-state nil)
+  (pcase (car err)
+    ('nil (agent-log--retarget-rendered-buffer
+           (agent-log--buffer-metadata)
+           (agent-log--render-fields
+            (gethash agent-log--session-id (agent-log--read-index)))))
+    ;; The newer render will reach this buffer.
+    ('agent-log--render-superseded nil)
+    ((or 'agent-log--source-changed 'agent-log--index-changed
+         'agent-log--summary-changed)
+     (agent-log--handle-file-change))
+    (_ (agent-log--stop-updates (error-message-string err)))))
+
+(defun agent-log--stop-updates (reason)
+  "Stop the live updates of the current buffer, and say so, with REASON."
+  (setq agent-log--render-state 'failed)
+  (message "agent-log: stopped updating %s: %s; press g to render it again"
+           (buffer-name) reason))
+
+(defun agent-log--buffer-metadata ()
+  "Return the render metadata of the current buffer's log.
+It has the path of the rendered file, so that the file keeps its name."
+  (list :file agent-log--source-file
+        :project (or agent-log--session-project "")
+        :backend agent-log--backend
+        :rendered-file agent-log--rendered-file))
 
 ;;;;; Navigation commands
 
@@ -3163,6 +3245,9 @@ When START and END are given, restrict to that region."
   (agent-log--apply-configured-visibility)
   (agent-log--hide-empty-turns))
 
+(defconst agent-log--section-boundary-regexp "^\\(##\\|---$\\)"
+  "Regexp matching the start of a line that ends the section before it.")
+
 (defun agent-log--find-section-end ()
   "Find the end of the #### section at point.
 Point must be at the beginning of a #### heading line.
@@ -3172,7 +3257,8 @@ blank lines before that boundary are included."
   (save-excursion
     (forward-line 1)
     (let ((limit (or (save-excursion
-                       (when (re-search-forward "^\\(##\\|---$\\)" nil t)
+                       (when (re-search-forward
+                              agent-log--section-boundary-regexp nil t)
                          (match-beginning 0)))
                      (point-max))))
       (goto-char limit)
@@ -3203,23 +3289,33 @@ search to that region."
             (overlay-put ov 'agent-log-section t)))
         (goto-char section-end)))))
 
-(defun agent-log--collapse-region (start end)
-  "Collapse or hide new sections between START and END."
-  (agent-log--apply-configured-visibility start end))
+(defun agent-log--show-added (from)
+  "Collapse or hide, as configured, what was added from position FROM on."
+  (save-excursion
+    (goto-char from)
+    ;; Text with no heading of its own belongs to the section before it.
+    (unless (looking-at-p agent-log--section-boundary-regexp)
+      (re-search-backward agent-log--section-boundary-regexp nil 'move))
+    (remove-overlays (point) (point-max) 'agent-log-section t)
+    (agent-log--apply-configured-visibility (point) (point-max))
+    (goto-char from)
+    (unless (looking-at-p "---$")
+      (re-search-backward "^---$" nil 'move))
+    (agent-log--hide-empty-turns (point))))
 
 (defun agent-log--remove-section-overlays ()
   "Remove all section visibility overlays from the current buffer."
-  (dolist (ov (overlays-in (point-min) (point-max)))
-    (when (overlay-get ov 'agent-log-section)
-      (delete-overlay ov))))
+  (remove-overlays (point-min) (point-max) 'agent-log-section t))
 
-(defun agent-log--hide-empty-turns ()
+(defun agent-log--hide-empty-turns (&optional start)
   "Hide turn headings whose visible content is entirely invisible.
 After tool/thinking sections are hidden, some assistant turns may
 contain no visible content.  This hides those headings and their
-preceding separator."
+preceding separator.  With START, look only at the turns from that
+position on, and show again those that now have visible content."
   (save-excursion
-    (goto-char (point-min))
+    (goto-char (or start (point-min)))
+    (remove-overlays (point) (point-max) 'agent-log-empty-turn t)
     (while (re-search-forward "^## Assistant — " nil t)
       (let* ((heading-bol (line-beginning-position))
              ;; Look for "---\n\n" separator just before the heading (5 chars back).
@@ -3240,6 +3336,7 @@ preceding separator."
         (when (agent-log--region-all-invisible-p content-start turn-end)
           (let ((ov (make-overlay turn-start turn-end nil t)))
             (overlay-put ov 'invisible 'agent-log-hidden)
+            (overlay-put ov 'agent-log-empty-turn t)
             (overlay-put ov 'agent-log-section t)))))))
 
 (defun agent-log--region-all-invisible-p (start end)
@@ -3261,24 +3358,16 @@ preceding separator."
   "Re-render from JSONL source and reload buffer."
   (interactive)
   (when agent-log--source-file
-    (setq agent-log--partial-line ""
-          agent-log--partial-bytes nil)
-    (if (and agent-log--session-id agent-log--rendered-file)
-        (let ((metadata (list :file agent-log--source-file
-                              :timestamp nil
-                              :project (or agent-log--session-project "")
-                              :display "")))
-          (agent-log--render-to-file
-           agent-log--session-id metadata agent-log--rendered-file)
-          (let ((inhibit-read-only t))
-            (erase-buffer)
-            (insert-file-contents agent-log--rendered-file)
-            (set-buffer-modified-p nil)
-            (goto-char (point-min))
-            (agent-log--collapse-as-configured)
-            (agent-log--maybe-insert-summary agent-log--session-id)
-            (agent-log--record-offset)))
-      (agent-log--render-full))))
+    (let ((render (agent-log--render-to-file agent-log--session-id
+                                             (agent-log--buffer-metadata))))
+      (agent-log--stop-watcher)
+      (setq agent-log--render-state nil)
+      (agent-log--load-render render)
+      (agent-log--maybe-insert-summary agent-log--session-id)
+      (goto-char (point-min))
+      (set-buffer-modified-p nil)
+      (when agent-log-live-update
+        (agent-log--start-watcher)))))
 
 (defun agent-log-copy-turn ()
   "Copy the current turn (from ## heading to next ##) to the kill ring."
@@ -3391,15 +3480,16 @@ summary prompt."
   (let ((backend (or backend (agent-log--default-backend)))
         (parts nil)
         (length 0))
-    (agent-log--map-jsonl-lines
+    (agent-transcript-map-lines
      file
-     (lambda (line)
+     (lambda (line &rest _)
        (when-let* ((text-pair
                     (agent-log--summary-text-from-line line backend)))
          (push (car text-pair) parts)
          (cl-incf length (cdr text-pair))))
-     (and bounded
-          (lambda () (< length agent-log-summary-max-content-length))))
+     :continue-p (and bounded
+                      (lambda ()
+                        (< length agent-log-summary-max-content-length))))
     (let ((text (string-join (nreverse parts))))
       (if bounded
           (agent-log--limit-summary-text text)
@@ -3411,61 +3501,14 @@ summary prompt."
     (when (and (not (string-empty-p line))
                (or (null backend)
                    (agent-log--summary-line-candidate-p backend prefix)))
-      (when-let* ((entry (condition-case nil
-                            (agent-log--parse-json-line line)
-                          (error nil))))
+      (when-let* ((entry (agent-transcript-parse-line line)))
         (agent-log--summary-text-from-entry entry backend)))))
-
-(defun agent-log--map-jsonl-lines (file function &optional continue-p)
-  "Call FUNCTION for each line in JSONL FILE.
-When CONTINUE-P is non-nil, stop before reading another chunk if it
-returns nil."
-  (let ((offset 0)
-        (chunk-size 65536)
-        done)
-    (with-temp-buffer
-      (set-buffer-multibyte nil)
-      (while (and (not done)
-                  (or (null continue-p) (funcall continue-p)))
-        ;; Append after the partial line.  Its bytes have already been
-        ;; searched, so resume the newline search at the first new byte.
-        (goto-char (point-max))
-        (let* ((inserted (cadr (insert-file-contents-literally
-                                file nil offset (+ offset chunk-size))))
-               (eof (< inserted chunk-size)))
-          (setq offset (+ offset inserted))
-          (while (and (not done)
-                      (or (null continue-p) (funcall continue-p))
-                      (search-forward "\n" nil t))
-            (let ((line (decode-coding-string
-                         (buffer-substring-no-properties
-                          (point-min) (1- (point)))
-                         'utf-8-unix t)))
-              (delete-region (point-min) (point))
-              (funcall function line)
-              (when (and continue-p (not (funcall continue-p)))
-                (setq done t))))
-          (when eof
-            (unless (or done (= (point-min) (point-max)))
-              (funcall function
-                       (decode-coding-string
-                        (buffer-substring-no-properties
-                         (point-min) (point-max))
-                        'utf-8-unix t)))
-            (setq done t)))))))
-
-(defun agent-log--summary-normalize-entries (entries backend)
-  "Return normalized summary ENTRIES for BACKEND."
-  (if backend
-      (agent-log--normalize-entries backend entries)
-    entries))
 
 (defun agent-log--summary-text-from-entry (entry backend)
   "Return (TEXT . LENGTH) extracted from summary ENTRY and BACKEND."
   (let ((parts nil)
         (length 0))
-    (dolist (normalized (agent-log--summary-normalize-entries
-                         (list entry) backend))
+    (dolist (normalized (agent-log--normalize (list entry) backend))
       (when-let* (((or (null backend)
                        (agent-log--conversation-entry-p backend normalized)))
                   (text (agent-log--conversation-entry-text

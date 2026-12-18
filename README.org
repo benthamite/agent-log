@@ -30,14 +30,14 @@ The core capabilities of =agent-log.el= are:
 
 - *Session browsing*.  A ~completing-read~ interface lists ordinary user sessions, grouped by project or as a flat list, sorted by recency.  Each candidate shows a backend-specific icon (SVG in GUI frames, a short text label in terminal frames), the date, project name, JSONL file size, and either an AI-generated summary or the first user message ([[#h:session-browsing][Session browsing]]).
 - *Lazy rendering*.  Sessions are rendered to =.md= files on first access.  The package tracks JSONL file sizes in an index to avoid re-rendering files that have not changed ([[#h:sync-and-rendering][Sync and rendering]]).
-- *Live updates*.  For active sessions, a ~file-notify~ watcher detects JSONL changes and appends new entries to both the =.md= file on disk and the open buffer in real time ([[#h:live-updates][Live updates]]).
+- *Live updates*.  For active sessions, a ~file-notify~ watcher detects JSONL changes and brings both the =.md= file on disk and the open buffer up to date ([[#h:live-updates][Live updates]]).
 - *Outline navigation*.  Rendered buffers use ~outline-minor-mode~ for folding tool calls, thinking blocks, and tool results.  Dedicated keybindings jump between conversation turns ([[#h:navigation][Navigation]]).
 - *Smart tool summaries*.  Each tool call is summarized by its most relevant input—the file path for Read/Write, the command for Bash, the pattern for Grep, and so on.
 - *AI-powered session summaries*.  Concise one-line and paragraph summaries for each session, generated through =gptel= or through the Claude Code or Codex command-line tool you are already logged in to, displayed in the browser and at the top of rendered buffers ([[#h:summary-generation][Summary generation]]).
 - *AI-powered search*.  A two-stage LLM pipeline lets you search your session history with natural language queries.  A scope-narrowing model filters sessions by project and date range, then a selection model identifies the most relevant sessions and presents a narrative with clickable links ([[#h:ai-search][AI search]]).
 - *Session resumption*.  You can resume any session directly in the coding agent from within the rendered buffer, provided the corresponding Emacs integration package is installed (e.g. =claude-code= for Claude Code) ([[#h:session-resumption][Session resumption]]).
 
-The package requires Emacs 29.1 or later, [[https://jblevins.org/projects/markdown-mode/][markdown-mode]] 2.6 or later, and [[https://github.com/magit/transient][transient]] 0.13.3 or later.  The optional summary feature requires either [[https://github.com/karthink/gptel][gptel]] or a logged-in Claude Code or Codex command-line tool ([[#h:summary-generation-options][Summary generation options]]).  Session resumption for Claude Code sessions requires [[https://github.com/stevemolitor/claude-code.el][claude-code]]; for Codex sessions it requires [[https://github.com/benthamite/codex.el][codex]].
+The package requires Emacs 29.1 or later, [[https://github.com/benthamite/agent-transcript][agent-transcript]] 0.1.0 or later, [[https://jblevins.org/projects/markdown-mode/][markdown-mode]] 2.6 or later, and [[https://github.com/magit/transient][transient]] 0.13.3 or later.  The optional summary feature requires either [[https://github.com/karthink/gptel][gptel]] or a logged-in Claude Code or Codex command-line tool ([[#h:summary-generation-options][Summary generation options]]).  Session resumption for Claude Code sessions requires [[https://github.com/stevemolitor/claude-code.el][claude-code]]; for Codex sessions it requires [[https://github.com/benthamite/codex.el][codex]].
 
 The development repository is on [[https://github.com/benthamite/agent-log][GitHub]].
 
@@ -51,7 +51,7 @@ The development repository is on [[https://github.com/benthamite/agent-log][GitH
 :CUSTOM_ID: h:manual-installation
 :END:
 
-Clone the repository to a directory on your Emacs load path and add the following to your init file:
+Clone the repository and that of =agent-transcript= to directories on your Emacs load path, and add the following to your init file:
 
 #+begin_src emacs-lisp
 (require 'agent-log)
@@ -62,22 +62,30 @@ Clone the repository to a directory on your Emacs load path and add the followin
 :CUSTOM_ID: h:installation-with-use-package
 :END:
 
-If you use ~use-package~, add one of the following snippets to your init file:
+If you use ~use-package~, add one of the following snippets to your init file.  Each also installs =agent-transcript=, which is not in a package archive:
 
 #+begin_src emacs-lisp
 ;; with vc
+(use-package agent-transcript
+  :vc (:url "https://github.com/benthamite/agent-transcript"))
 (use-package agent-log
   :vc (:url "https://github.com/benthamite/agent-log"))
 
 ;; with elpaca
+(use-package agent-transcript
+  :ensure (:host github :repo "benthamite/agent-transcript"))
 (use-package agent-log
   :ensure (:host github :repo "benthamite/agent-log"))
 
 ;; with straight
+(use-package agent-transcript
+  :straight (:host github :repo "benthamite/agent-transcript"))
 (use-package agent-log
   :straight (:host github :repo "benthamite/agent-log"))
 
 ;; with quelpa
+(use-package agent-transcript
+  :quelpa (agent-transcript :fetcher github :repo "benthamite/agent-transcript"))
 (use-package agent-log
   :quelpa (agent-log :fetcher github :repo "benthamite/agent-log"))
 #+end_src
@@ -201,7 +209,7 @@ The user option ~agent-log-slug-max-length~ sets the maximum length of the slug 
 
 #+vindex: agent-log-live-update
 
-The user option ~agent-log-live-update~ controls whether the package watches the source JSONL file for changes when a rendered buffer is open.  When non-~nil~ (the default), a ~file-notify~ watcher detects new entries appended to the JSONL file and renders them into both the open buffer and the =.md= file on disk.  This means you can have a rendered log open alongside an active coding agent session and see new turns appear as they happen.
+The user option ~agent-log-live-update~ controls whether the package watches the source JSONL file for changes when a rendered buffer is open.  When non-~nil~ (the default), a ~file-notify~ watcher detects what the JSONL file gets and renders it into both the open buffer and the =.md= file on disk.  This means you can have a rendered log open alongside an active coding agent session and see new turns appear as they happen.  The result is the same as that of rendering the whole log again, and it goes on after the session's log is redacted or otherwise replaced ([[#h:live-update-mechanism][Live update mechanism]]).
 
 Set this to ~nil~ if you experience performance issues with file watching, or if you are on a system where ~file-notify~ is not reliable (e.g., certain remote filesystems via TRAMP).
 
@@ -526,7 +534,7 @@ Patterns run against whole JSONL lines, which can be megabytes long.  To match a
 
 Redaction is applied at two layers:
 
-1. /Render-time/ via =:filter-return= advice on ~agent-log--render-entry~, so every rendered entry passes through the redactor on its way to the Markdown file.  Covers both the full-render path (~agent-log--render-to-file~) and the live-update path (~agent-log--append-rendered-line~).
+1. /Render-time/ via =:filter-return= advice on ~agent-log--render-entry~, so every rendered entry passes through the redactor on its way to the Markdown file.  Covers both the full-render path (~agent-log--render-to-file~) and the live-update path (~agent-log--update-last-turn~).
 2. /Source-level/ via ~agent-log-redact-scrub-jsonl~, which walks each .jsonl under ~agent-log-redact-jsonl-roots~ (Claude Code's =~/.claude/projects/=, Codex's =~/.codex/sessions/=), parses each line as JSON, and rewrites non-opaque string values through ~agent-log-redact-text~ atomically.  JSON object keys and values under ~agent-log-redact-opaque-json-keys~ are preserved unchanged.  Files modified within ~agent-log-redact-active-session-seconds~ are skipped to avoid racing with an active session.
 
 Source-level scrubbing is the authoritative redaction for plaintext transcript fields: once the JSONL is clean, every downstream rendering of that session is automatically clean, and there is no plain-text copy of the secret on local disk.  Session-resume remains safe only if authenticated or encrypted resume fields are preserved byte-for-byte; by default, keys such as =encrypted_content=, =signature=, =ciphertext=, =nonce=, =mac=, =tag=, and suffixed variants such as =thinking_signature= are treated as opaque.
@@ -730,7 +738,13 @@ The session header (the =# Session: ...= line at the top of each rendered file) 
 :CUSTOM_ID: h:live-update-mechanism
 :END:
 
-When ~agent-log-live-update~ is non-~nil~ and a rendered buffer is open, the package registers a ~file-notify~ watcher on the source JSONL file.  When the file grows, the watcher reads only the new bytes (from the previously recorded offset to the new file size), handling incomplete UTF-8 sequences at chunk boundaries.  New complete lines are parsed and rendered incrementally, appended to both the buffer and the =.md= file on disk.  Partial lines (those not terminated by a newline) are buffered and completed when the next chunk arrives.
+When ~agent-log-live-update~ is non-~nil~ and a rendered buffer is open, the package registers a ~file-notify~ watcher on the source JSONL file.  It keeps two byte offsets into that file: where the last record shown ends, and where the last turn begins.  They are stored in the index with the rendered file, so a later session goes on from them.
+
+When the file changes, the package reads it from the start of the last turn, renders that turn again with whatever followed it, and replaces the old text of the turn, in the rendered file first and then in the buffer.  Only the lines that differ are written.  Rendering the turn again, rather than adding to it, is what keeps a turn whole when its records arrive one by one, as Codex writes them.  A record that is still being written is left until its line is complete.
+
+The old text of the turn must be what the buffer and the rendered file end with.  If it is not, for instance because secrets were redacted from the log or a rendering option changed, the whole log is rendered again in a background process, and updates go on from there.  If they still do not match after that, updates stop with a message; =g= (~agent-log-refresh~) starts them again.
+
+The watcher survives the log being replaced by another file of the same name, as redaction does.  Whenever it starts, the package first adds what the log got in the meantime.
 
 * Troubleshooting
 :PROPERTIES:
@@ -749,7 +763,7 @@ Ensure that ~agent-log-directory~ points to the correct configuration directory 
 :CUSTOM_ID: h:rendered-files-not-updating
 :END:
 
-If a rendered file appears stale, press =g= (~agent-log-refresh~) in the buffer to force a full re-render ([[#h:sync-and-rendering][Sync and rendering]]).  You can also delete the index file (=_index.el= in the rendered directory) to force re-rendering of all ordinary sessions on next access.
+If a rendered file appears stale, press =g= (~agent-log-refresh~) in the buffer to force a full re-render ([[#h:sync-and-rendering][Sync and rendering]]).  If the session goes on, this also starts live updates that had stopped.  You can also delete the index file (=_index.el= in the rendered directory) to force re-rendering of all ordinary sessions on next access.
 
 ** Live updates not working
 :PROPERTIES:

@@ -1,7 +1,7 @@
 ;;; agent-log-test.el --- Tests for agent-log  -*- lexical-binding: t; -*-
 
 ;; Tests for agent-log.el: JSONL parsing, rendering, index management,
-;; tool summarization, UTF-8 handling, timestamps, and session metadata.
+;; tool summarization, live updates, timestamps, and session metadata.
 
 ;;; Code:
 
@@ -36,6 +36,50 @@ Cleans up afterwards."
     (with-temp-file path
       (insert content))
     path))
+
+(defun agent-log-test--write-bytes (file bytes &optional append)
+  "Write BYTES to FILE as they are, at its end when APPEND is non-nil."
+  (let ((coding-system-for-write 'no-conversion))
+    (write-region bytes nil file append 'quiet)))
+
+(defun agent-log-test--file-text (file)
+  "Return the text of FILE, which is UTF-8."
+  (with-temp-buffer
+    (let ((coding-system-for-read 'utf-8-unix))
+      (insert-file-contents file))
+    (buffer-string)))
+
+(defun agent-log-test--line (&rest record)
+  "Return the line a log has for RECORD, a plist, as UTF-8 bytes."
+  (concat (json-serialize record) "\n"))
+
+(defun agent-log-test--item (&rest payload)
+  "Return the line a Codex log has for a response item with PAYLOAD."
+  (agent-log-test--line :type "response_item" :timestamp "2026-01-01T00:00:00Z"
+                        :payload payload))
+
+(defun agent-log-test--said (key role text)
+  "Return the line of a log of backend KEY in which ROLE says TEXT.
+KEY is `claude-code' or `codex'."
+  (if (eq key 'codex)
+      (agent-log-test--item
+       :type "message" :role role
+       :content (vector (list :type (if (equal role "user")
+                                        "input_text"
+                                      "output_text")
+                              :text text)))
+    (agent-log-test--line :type role :timestamp "2026-01-01T00:00:00Z" :cwd "/p"
+                          :message
+                          (list :role role
+                                :content (if (equal role "user")
+                                             text
+                                           (vector (list :type "text"
+                                                         :text text)))))))
+
+(defun agent-log-test--backend (key)
+  "Return a backend of type KEY that owns the logs in `agent-log-test--dir'."
+  (funcall (if (eq key 'codex) #'agent-log--make-codex #'agent-log--make-claude)
+           :name "Test" :key key :directory agent-log-test--dir))
 
 (defun agent-log-test--make-entry (type role content &optional timestamp)
   "Build a conversation entry plist.
@@ -77,91 +121,24 @@ SUMMARY defaults to ONELINE."
           :summary-conversation-hash
           (agent-log--conversation-text-hash-with-version text 1))))
 
-;;;;; JSONL parsing
+;;;;; Reading logs
 
-(ert-deftest agent-log-test-parse-json-line/simple-object ()
-  "Parses a simple JSON object into a plist."
-  (let ((result (agent-log--parse-json-line "{\"type\":\"user\",\"id\":1}")))
-    (should (equal (plist-get result :type) "user"))
-    (should (equal (plist-get result :id) 1))))
-
-(ert-deftest agent-log-test-parse-json-line/nested-object ()
-  "Parses nested JSON into nested plists."
-  (let ((result (agent-log--parse-json-line
-                 "{\"message\":{\"role\":\"user\",\"content\":\"hello\"}}")))
-    (should (equal (plist-get (plist-get result :message) :role) "user"))
-    (should (equal (plist-get (plist-get result :message) :content) "hello"))))
-
-(ert-deftest agent-log-test-parse-json-line/array ()
-  "Parses JSON arrays as lists."
-  (let ((result (agent-log--parse-json-line "{\"items\":[1,2,3]}")))
-    (should (equal (plist-get result :items) '(1 2 3)))))
-
-(ert-deftest agent-log-test-parse-json-line/invalid-json ()
-  "Signals an error for invalid JSON."
-  (should-error (agent-log--parse-json-line "not json")))
-
-(ert-deftest agent-log-test-parse-json-line/empty-string ()
-  "Signals an error for empty string."
-  (should-error (agent-log--parse-json-line "")))
-
-(ert-deftest agent-log-test-parse-json-line/unicode ()
-  "Handles Unicode characters in JSON."
-  (let ((result (agent-log--parse-json-line "{\"text\":\"café ☕ 日本語\"}")))
-    (should (equal (plist-get result :text) "café ☕ 日本語"))))
-
-(ert-deftest agent-log-test-read-file-lines/normal ()
-  "Reads non-empty lines from a file."
+(ert-deftest agent-log-test-read-log ()
+  "Each record comes with where it starts and ends, and bad lines are skipped."
   (agent-log-test--with-temp-dir
-    (let ((path (agent-log-test--write-file "test.jsonl"
-                                              "line1\nline2\nline3\n")))
-      (should (equal (agent-log--read-file-lines path)
-                     '("line1" "line2" "line3"))))))
-
-(ert-deftest agent-log-test-read-file-lines/empty-lines-skipped ()
-  "Empty lines between content are skipped."
-  (agent-log-test--with-temp-dir
-    (let ((path (agent-log-test--write-file "test.jsonl"
-                                              "line1\n\nline2\n")))
-      (should (equal (agent-log--read-file-lines path)
-                     '("line1" "line2"))))))
-
-(ert-deftest agent-log-test-parse-jsonl-file/valid-entries ()
-  "Parses multiple valid JSONL entries."
-  (agent-log-test--with-temp-dir
-    (let* ((content (concat "{\"type\":\"user\"}\n"
-                            "{\"type\":\"assistant\"}\n"))
-           (path (agent-log-test--write-file "test.jsonl" content))
-           (result (agent-log--parse-jsonl-file path)))
-      (should (= (length result) 2))
-      (should (equal (plist-get (car result) :type) "user"))
-      (should (equal (plist-get (cadr result) :type) "assistant")))))
-
-(ert-deftest agent-log-test-parse-jsonl-file/malformed-lines-skipped ()
-  "Malformed JSON lines are silently skipped."
-  (agent-log-test--with-temp-dir
-    (let* ((content (concat "{\"type\":\"user\"}\n"
-                            "NOT VALID JSON\n"
-                            "{\"type\":\"assistant\"}\n"))
-           (path (agent-log-test--write-file "test.jsonl" content))
-           (result (agent-log--parse-jsonl-file path)))
-      (should (= (length result) 2)))))
-
-(ert-deftest agent-log-test-parse-jsonl-file/all-malformed ()
-  "Returns empty list when all lines are malformed."
-  (agent-log-test--with-temp-dir
-    (let* ((path (agent-log-test--write-file "test.jsonl"
-                                              "bad\nalso bad\n"))
-           (result (agent-log--parse-jsonl-file path)))
-      (should (null result)))))
-
-(ert-deftest agent-log-test-try-parse-json/valid ()
-  "Returns parsed result for valid JSON."
-  (should (equal (plist-get (agent-log--try-parse-json "{\"a\":1}") :a) 1)))
-
-(ert-deftest agent-log-test-try-parse-json/invalid ()
-  "Returns nil for invalid JSON."
-  (should (null (agent-log--try-parse-json "invalid"))))
+    (let ((log (expand-file-name "log.jsonl" agent-log-test--dir)))
+      (agent-log-test--write-bytes
+       log (encode-coding-string
+            "{\"a\":\"é\"}\nbad\n\n[1]\n{\"b\":[1,2]}\n{\"c\":" 'utf-8))
+      (should (equal (agent-log--read-log log)
+                     '(((:log-start 0 :log-end 11 :a "é")
+                        (:log-start 20 :log-end 32 :b (1 2)))
+                       . 32)))
+      (should (equal (agent-log--read-log log 11)
+                     '(((:log-start 20 :log-end 32 :b (1 2))) . 32)))
+      (agent-log-test--write-bytes log "3}" t)
+      (should (equal (agent-log--read-log log 32)
+                     '(((:log-start 32 :log-end 39 :c 3)) . 39))))))
 
 ;;;;; Entry classification
 
@@ -874,6 +851,25 @@ EXTRA is a plist of further top-level fields."
                        (forward-line -1)
                        (gethash "customTitle" (json-parse-buffer)))
                      "‘x’ café")))))
+
+(ert-deftest agent-log-test-claude-append-custom-title/keeps-render-current ()
+  "The index moves past the title only for a render that held the whole log."
+  (dolist (behind '(0 3))
+    (agent-log-test--with-temp-dir
+      (let* ((log (agent-log-test--write-file "log.jsonl" "{\"type\":\"user\"}\n"))
+             (size (file-attribute-size (file-attributes log)))
+             (index (make-hash-table :test #'equal)))
+        (puthash "s" (list :file "s.md" :jsonl-size (- size behind)
+                           :jsonl-turn 0)
+                 index)
+        (agent-log-claude--append-custom-title log "s" "Café" index)
+        (should (equal (gethash "s" index)
+                       (list :file "s.md"
+                             :jsonl-size
+                             (if (= behind 0)
+                                 (file-attribute-size (file-attributes log))
+                               (- size behind))
+                             :jsonl-turn 0 :custom-title t)))))))
 
 (ert-deftest agent-log-test-claude-read-sessions/applies-resume-filters ()
   "Each transcript `claude --resume' leaves out stays out of the list."
@@ -1930,49 +1926,6 @@ refresh from noticing until the file changed again."
                        (list :type "tool_result" :content "result 2"))))
     (should (= (length (agent-log--collect-tool-results content)) 2))))
 
-;;;;; UTF-8 boundary detection
-
-(ert-deftest agent-log-test-incomplete-utf8/complete-ascii ()
-  "ASCII string has no incomplete tail."
-  (should (= (agent-log--incomplete-utf8-tail-length
-              (encode-coding-string "hello" 'raw-text))
-             0)))
-
-(ert-deftest agent-log-test-incomplete-utf8/complete-multibyte ()
-  "Complete multibyte string has no incomplete tail."
-  (should (= (agent-log--incomplete-utf8-tail-length
-              (encode-coding-string "café" 'utf-8))
-             0)))
-
-(ert-deftest agent-log-test-incomplete-utf8/truncated-2byte ()
-  "Detects incomplete 2-byte sequence (lead byte only)."
-  (let* ((full (encode-coding-string "é" 'utf-8))
-         (partial (substring full 0 1)))
-    (should (= (agent-log--incomplete-utf8-tail-length partial) 1))))
-
-(ert-deftest agent-log-test-incomplete-utf8/truncated-3byte ()
-  "Detects incomplete 3-byte sequence."
-  (let* ((full (encode-coding-string "€" 'utf-8))  ; 3 bytes
-         (partial (substring full 0 2)))
-    (should (= (agent-log--incomplete-utf8-tail-length partial) 2))))
-
-(ert-deftest agent-log-test-incomplete-utf8/truncated-4byte ()
-  "Detects incomplete 4-byte sequence."
-  (let* ((full (encode-coding-string "𐍈" 'utf-8))  ; 4-byte Gothic letter
-         (partial (substring full 0 2)))
-    (should (= (agent-log--incomplete-utf8-tail-length partial) 2))))
-
-(ert-deftest agent-log-test-incomplete-utf8/empty-string ()
-  "Empty string has no incomplete tail."
-  (should (= (agent-log--incomplete-utf8-tail-length "") 0)))
-
-(ert-deftest agent-log-test-incomplete-utf8/ascii-then-truncated ()
-  "ASCII followed by truncated multibyte."
-  (let* ((ascii (encode-coding-string "hello" 'raw-text))
-         (full-utf8 (encode-coding-string "é" 'utf-8))
-         (combined (concat ascii (substring full-utf8 0 1))))
-    (should (= (agent-log--incomplete-utf8-tail-length combined) 1))))
-
 ;;;;; Front matter
 
 (ert-deftest agent-log-test-render-front-matter ()
@@ -2122,11 +2075,13 @@ refresh from noticing until the file changed again."
            (metadata (list :file jsonl-path
                            :timestamp 1700000000000
                            :project "/home/user/project"
-                           :display "Fix the bug"))
-           (result (agent-log--render-to-file "s1" metadata output-path)))
-      ;; Returns (rendered-path . jsonl-size)
-      (should (equal (car result) output-path))
-      (should (numberp (cdr result)))
+                           :display "Fix the bug"
+                           :rendered-file output-path))
+           (result (agent-log--render-to-file "s1" metadata)))
+      (should (equal (plist-get result :file) output-path))
+      (should (= (plist-get result :jsonl-size) (string-bytes jsonl-content)))
+      (should (= (plist-get result :jsonl-turn)
+                 (string-search "{\"type\":\"assistant\"" jsonl-content)))
       ;; File should exist and contain expected content
       (should (file-exists-p output-path))
       (let ((content (with-temp-buffer
@@ -2150,8 +2105,9 @@ refresh from noticing until the file changed again."
              "ANOTHER BAD LINE\n"))
            (jsonl-path (agent-log-test--write-file "test.jsonl" jsonl-content))
            (output-path (expand-file-name "output.md" agent-log-test--dir))
-           (metadata (list :file jsonl-path :timestamp nil :project "" :display ""))
-           (result (agent-log--render-to-file "s1" metadata output-path)))
+           (metadata (list :file jsonl-path :timestamp nil :project "" :display ""
+                           :rendered-file output-path)))
+      (agent-log--render-to-file "s1" metadata)
       (should (file-exists-p output-path))
       (let ((content (with-temp-buffer
                        (insert-file-contents output-path)
@@ -2169,8 +2125,9 @@ refresh from noticing until the file changed again."
              "\"transforming \\u0000virtual:entry \\u2014 done\"}}\n"))
            (jsonl-path (agent-log-test--write-file "test.jsonl" jsonl-content))
            (output-path (expand-file-name "output.md" agent-log-test--dir))
-           (metadata (list :file jsonl-path :timestamp nil :project "" :display "")))
-      (agent-log--render-to-file "s1" metadata output-path)
+           (metadata (list :file jsonl-path :timestamp nil :project "" :display ""
+                           :rendered-file output-path)))
+      (agent-log--render-to-file "s1" metadata)
       (let ((raw (with-temp-buffer
                    (set-buffer-multibyte nil)
                    (insert-file-contents-literally output-path)
@@ -2197,7 +2154,7 @@ refresh from noticing until the file changed again."
                            :display ""
                            :backend agent-log-test--claude-backend))
            (result (agent-log--render-to-file "s1" metadata))
-           (rendered-path (car result))
+           (rendered-path (plist-get result :file))
            (expected-timestamp "2026-06-04_10-21"))
       (should (string-match-p "/project/" rendered-path))
       (should-not (string-match-p "/unknown/" rendered-path))
@@ -2227,10 +2184,41 @@ refresh from noticing until the file changed again."
       (agent-log--write-index index)
       (let* ((result (agent-log--render-to-file "s1" metadata))
              (content (with-temp-buffer
-                        (insert-file-contents (car result))
+                        (insert-file-contents (plist-get result :file))
                         (buffer-string))))
         (should (string-match-p "> \\*\\*Summary\\*\\*: Existing abstract"
                                 content))))))
+
+(ert-deftest agent-log-test-render-to-file/offsets ()
+  "The result says how far the render goes and where its last turn starts."
+  (pcase-dolist
+      (`(,key ,lines ,rest ,turn)
+       (let ((hello (agent-log-test--said 'claude-code "user" "Hello"))
+             (hi (agent-log-test--said 'claude-code "assistant" "Hi"))
+             (ask (agent-log-test--said 'codex "user" "Hello"))
+             (call (agent-log-test--item :type "function_call" :name "shell"
+                                         :arguments "{}" :call_id "c1"))
+             (done (agent-log-test--said 'codex "assistant" "Done"))
+             (other (agent-log-test--line :type "progress" :cwd "/p")))
+         `((claude-code (,hello ,hi) "" ,(length hello))
+           ;; The start of a record is not rendered, so it does not count.
+           (claude-code (,hello ,hi) "{\"type\":\"us" ,(length hello))
+           ;; A whole turn of Codex is many records.
+           (codex (,ask ,call ,done) "" ,(length ask))
+           ;; Without a message the header and the file's name can change.
+           (claude-code (,other) "" nil))))
+    (agent-log-test--with-temp-dir
+      (let ((log (expand-file-name "log.jsonl" agent-log-test--dir))
+            (out (expand-file-name "out.md" agent-log-test--dir))
+            (lines (apply #'concat lines)))
+        (agent-log-test--write-bytes log (concat lines rest))
+        (should (equal (agent-log--render-to-file
+                        "s" (list :file log :rendered-file out
+                                  :backend (agent-log-test--backend key)))
+                       (list :file out :jsonl-size (length lines)
+                             :jsonl-turn turn)))
+        (should (string-search (format "<!-- jsonl-size: %d -->" (length lines))
+                               (agent-log-test--file-text out)))))))
 
 ;;;;; Summary parsing
 
@@ -4287,119 +4275,6 @@ echo area two lines tall."
         (should-not (string-search "STALE" content)))
       (should-not (file-exists-p old-path)))))
 
-(ert-deftest agent-log-test-ensure-rendered/migrates-live-buffer ()
-  "Migration keeps live appends and buffer cleanup on the canonical file."
-  (agent-log-test--with-temp-dir
-    (let* ((agent-log-rendered-directory agent-log-test--dir)
-           (agent-log-live-update nil)
-           (backend (agent-log--make-claude
-                     :name "Claude" :key 'claude-code
-                     :directory agent-log-test--dir))
-           (line "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hello\"}}\n")
-           (source (agent-log-test--write-file "session.jsonl" line))
-           (metadata (list :file source :timestamp 1700000000000
-                           :project "/project" :display "Old"
-                           :backend backend))
-           (old-path (agent-log--ensure-rendered "s1" metadata))
-           (buffer (find-file-noselect old-path))
-           new-path)
-      (unwind-protect
-          (progn
-            (with-current-buffer buffer
-              (agent-log-mode)
-              (setq agent-log--source-file source
-                    agent-log--session-id "s1"
-                    agent-log--rendered-file old-path
-                    agent-log--backend backend)
-              (agent-log--record-offset))
-            (setq metadata (plist-put metadata :display "New")
-                  new-path (agent-log--ensure-rendered "s1" metadata))
-            (write-region line nil source t 'quiet)
-            (with-current-buffer buffer
-              (agent-log--handle-file-change)
-              (should (equal agent-log--rendered-file new-path))
-              (should (equal buffer-file-name new-path))
-              (should (eq major-mode 'agent-log-mode))
-              (should (equal agent-log--session-id "s1")))
-            (should-not (file-exists-p old-path))
-            (should (agent-log--rendered-owner-matches-p new-path "s1" backend))
-            (should (equal (agent-log--ensure-rendered "s1" metadata) new-path))
-            (kill-buffer buffer)
-            (should (equal (plist-get (gethash "s1" (agent-log--read-index)) :file)
-                           new-path)))
-        (when (buffer-live-p buffer)
-          (kill-buffer buffer))))))
-
-(ert-deftest agent-log-test-ensure-rendered/retargets-source-watcher ()
-  "A new source at the same rendered path replaces live contents and watcher."
-  (agent-log-test--with-temp-dir
-    (let* ((agent-log-rendered-directory agent-log-test--dir)
-           (backend (agent-log--make-claude
-                     :name "Claude" :key 'claude-code
-                     :directory agent-log-test--dir))
-           (line "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hello\"}}\n")
-           (source (agent-log-test--write-file "old.jsonl" line))
-           (new-source (agent-log-test--write-file "new.jsonl" (concat line line)))
-           (metadata (list :file source :timestamp 1700000000000
-                           :project "/project" :display "Hello"
-                           :backend backend))
-           (path (agent-log--ensure-rendered "s1" metadata))
-           (buffer (find-file-noselect path)))
-      (unwind-protect
-          (with-current-buffer buffer
-            (agent-log-mode)
-            (setq agent-log--source-file source
-                  agent-log--session-id "s1"
-                  agent-log--rendered-file path
-                  agent-log--backend backend
-                  agent-log--partial-line "unfinished"
-                  agent-log--partial-bytes (unibyte-string 194))
-            (agent-log--record-offset)
-            (agent-log--start-watcher)
-            (setq metadata (plist-put metadata :file new-source))
-            (agent-log--ensure-rendered "s1" metadata)
-            (should (file-notify-valid-p agent-log--watcher))
-            (should (equal agent-log--source-file new-source))
-            (should (= agent-log--file-offset (* 2 (string-bytes line))))
-            (should (equal agent-log--partial-line ""))
-            (should-not agent-log--partial-bytes)
-            (write-region line nil new-source t 'quiet)
-            (agent-log--handle-file-change)
-            (should (equal (buffer-substring-no-properties (point-min) (point-max))
-                           (with-temp-buffer
-                             (insert-file-contents path)
-                             (buffer-string)))))
-        (when (buffer-live-p buffer)
-          (kill-buffer buffer))))))
-
-(ert-deftest agent-log-test-retarget-rendered-buffer/preserves-partial-turn ()
-  "Retargeting at the same source offset preserves incomplete JSON."
-  (agent-log-test--with-temp-dir
-    (let* ((agent-log-rendered-directory agent-log-test--dir)
-           (backend (agent-log--make-claude
-                     :name "Claude" :key 'claude-code
-                     :directory agent-log-test--dir))
-           (line "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hello\"}}\n")
-           (prefix (substring line 0 20))
-           (source (agent-log-test--write-file "session.jsonl" prefix))
-           (path (agent-log-test--write-file
-                  "session.md" (agent-log--render-front-matter
-                                "s1" source (length prefix) backend))))
-      (with-temp-buffer
-        (set-visited-file-name path t)
-        (agent-log-mode)
-        (setq agent-log--source-file source
-              agent-log--backend backend
-              agent-log--rendered-file path
-              agent-log--file-offset (length prefix))
-        (agent-log--process-incremental-text prefix nil)
-        (agent-log--retarget-rendered-buffer
-         (list :file source :backend backend) (cons path (length prefix)))
-        (should (equal agent-log--partial-line prefix))
-        (agent-log--process-incremental-text (substring line 20) nil)
-        (should (string-search "hello" (buffer-string)))
-        (should (equal agent-log--partial-line ""))))))
-
 (ert-deftest agent-log-test-ensure-rendered/refuses-wrong-owner-target ()
   "Never overwrites a canonical path whose front matter has another owner."
   (agent-log-test--with-temp-dir
@@ -4505,52 +4380,637 @@ echo area two lines tall."
         (list :timestamp 0 :project ".." :display "x"
               :backend agent-log-test--claude-backend))))))
 
-(ert-deftest agent-log-test-process-incremental-text/complete-lines ()
-  "Processes complete JSONL lines."
-  (with-temp-buffer
-    (agent-log-mode)
-    (let ((agent-log--partial-line "")
-          (agent-log--backend agent-log-test--claude-backend)
-          (agent-log--source-file nil)
-          (agent-log--rendered-file nil)
-          (inhibit-read-only t))
-      (insert "# Session: test — unknown\n\n")
-      ;; Process a complete user entry line
-      (agent-log--process-incremental-text
-       (concat "{\"type\":\"user\",\"timestamp\":\"2023-11-14T12:00:00Z\","
-               "\"message\":{\"role\":\"user\",\"content\":\"hello\"}}\n")
-       nil)
-      (should (string-match-p "## User" (buffer-string)))
-      (should (string-match-p "hello" (buffer-string))))))
+;;;;; Live updates
 
-(ert-deftest agent-log-test-process-incremental-text/partial-line-saved ()
-  "Saves incomplete line for next call."
-  (with-temp-buffer
-    (agent-log-mode)
-    (let ((agent-log--partial-line "")
-          (agent-log--source-file nil)
-          (agent-log--rendered-file nil))
-      (agent-log--process-incremental-text
-       "{\"type\":\"user\",\"partial" nil)
-      ;; Partial line should be saved
-      (should (equal agent-log--partial-line "{\"type\":\"user\",\"partial")))))
+(defvar agent-log-test--renders nil
+  "The whole renders that live updates asked for, as a count.")
 
-(ert-deftest agent-log-test-process-incremental-text/partial-line-completed ()
-  "Completes a previously partial line."
-  (with-temp-buffer
-    (agent-log-mode)
-    (let ((agent-log--partial-line "{\"type\":\"us")
-          (agent-log--backend agent-log-test--claude-backend)
-          (agent-log--source-file nil)
-          (agent-log--rendered-file nil)
-          (inhibit-read-only t))
-      (insert "# Session: test — unknown\n\n")
-      ;; Complete the partial line
-      (agent-log--process-incremental-text
-       (concat "er\",\"timestamp\":\"2023-11-14T12:00:00Z\","
-               "\"message\":{\"role\":\"user\",\"content\":\"hello\"}}\n")
-       nil)
-      (should (string-match-p "hello" (buffer-string))))))
+(defmacro agent-log-test--with-open-log (key bytes &rest body)
+  "Open a log of backend KEY that holds BYTES, and run BODY in its buffer.
+The log is not watched.  A whole render that a live update asks for is
+done at once, in this process, and counted in `agent-log-test--renders'.
+BODY can use `log', the path of the log."
+  (declare (indent 2) (debug t))
+  `(agent-log-test--with-temp-dir
+     (let* ((agent-log-test--dir
+             ;; Emacs asks about a changed file that is written by this name.
+             (file-truename agent-log-test--dir))
+            (agent-log-rendered-directory
+             (expand-file-name "rendered" agent-log-test--dir))
+            (agent-log-live-update nil)
+            (agent-log--index-cache nil)
+            (agent-log--index-cache-state nil)
+            (agent-log-test--renders 0)
+            (process-environment
+             (cons (concat "CODEX_HOME=" agent-log-test--dir)
+                   process-environment))
+            (log (agent-log-test--write-file "sessions/log.jsonl" ""))
+            (buffer nil))
+       (agent-log-test--write-bytes log ,bytes)
+       (cl-letf (((symbol-function 'agent-log--render-session-async)
+                  (lambda (session _index _defer-index-write callback)
+                    (cl-incf agent-log-test--renders)
+                    (agent-log--ensure-rendered (car session) (cdr session))
+                    (funcall callback nil))))
+         (unwind-protect
+             (with-current-buffer
+                 (setq buffer (agent-log-test--open-log ,key log))
+               ,@body)
+           (when (buffer-live-p buffer)
+             (kill-buffer buffer)))))))
+
+(defun agent-log-test--open-log (key log)
+  "Open LOG, of backend KEY, and return its buffer."
+  (save-window-excursion
+    (agent-log--open-rendered "s" (agent-log-test--log-metadata key log "Hello"))
+    (current-buffer)))
+
+(defun agent-log-test--log-metadata (key log display)
+  "Return the metadata of LOG, of backend KEY, with DISPLAY for its name."
+  (list :file log :timestamp 0 :project "/p" :display display
+        :backend (agent-log-test--backend key)))
+
+(defun agent-log-test--log-gets (bytes)
+  "Add BYTES to the log of the current buffer, and tell the buffer."
+  (agent-log-test--write-bytes agent-log--source-file bytes t)
+  (agent-log--handle-file-change))
+
+(defun agent-log-test--count (text)
+  "Return how many times TEXT occurs in the current buffer."
+  (save-excursion
+    (how-many (regexp-quote text) (point-min) (point-max))))
+
+(defun agent-log-test--should-match-log ()
+  "Check that the buffer and its file are what a new render of the log gives.
+What comes before the session's heading is left out, since it says when
+the file was first made."
+  (let* ((fresh (expand-file-name "fresh.md" agent-log-test--dir))
+         (render (agent-log--render-to-file
+                  agent-log--session-id
+                  (plist-put (agent-log--buffer-metadata) :rendered-file fresh)))
+         (text (buffer-substring-no-properties (point-min) (point-max))))
+    (should (equal text (agent-log-test--file-text agent-log--rendered-file)))
+    (should (equal (agent-log-test--from-heading text)
+                   (agent-log-test--from-heading
+                    (agent-log-test--file-text fresh))))
+    (should (equal (list agent-log--file-offset agent-log--turn-offset)
+                   (list (plist-get render :jsonl-size)
+                         (plist-get render :jsonl-turn))))
+    (should-not (buffer-modified-p))))
+
+(defun agent-log-test--from-heading (text)
+  "Return the part of TEXT, a rendered log, from the session's heading on."
+  (substring text (string-search "# Session: " text)))
+
+(defun agent-log-test--codex-turn ()
+  "Return the lines of one turn of Codex, of many records, as a list."
+  (list (agent-log-test--item
+         :type "reasoning"
+         :summary [(:type "summary_text" :text "Thinking hard")])
+        (agent-log-test--item :type "function_call" :name "shell"
+                              :arguments "{\"command\":\"ls\"}" :call_id "c1")
+        (agent-log-test--item :type "function_call_output" :call_id "c1"
+                              :output "file.txt")
+        (agent-log-test--said 'codex "assistant" "One file")))
+
+(defun agent-log-test--visible-text ()
+  "Return the text of the current buffer that is not hidden."
+  (let ((position (point-min)) parts)
+    (while (< position (point-max))
+      (let ((next (next-single-char-property-change position 'invisible)))
+        (unless (invisible-p position)
+          (push (buffer-substring-no-properties position next) parts))
+        (setq position next)))
+    (apply #'concat (nreverse parts))))
+
+(ert-deftest agent-log-test-live-update/record-in-pieces ()
+  "A record that comes byte by byte appears once, when it is whole."
+  (dolist (key '(claude-code codex))
+    (agent-log-test--with-open-log key (agent-log-test--said key "user" "Hello")
+      (let* ((line (agent-log-test--said key "assistant" "né 🦊 done"))
+             (whole (- (length line) 2)))
+        (dotimes (i (length line))
+          (agent-log-test--log-gets (substring line i (1+ i)))
+          (should (= (agent-log-test--count "né 🦊 done") (if (< i whole) 0 1)))))
+      (agent-log-test--should-match-log)
+      (should (= agent-log-test--renders 0)))))
+
+(ert-deftest agent-log-test-live-update/opened-amid-record ()
+  "A log opened while a record is being written gets that record once."
+  (dolist (key '(claude-code codex))
+    (let* ((hello (agent-log-test--said key "user" "Hello"))
+           (line (agent-log-test--said key "assistant" "né 🦊 done"))
+           (fox (string-search (encode-coding-string "🦊" 'utf-8) line)))
+      (dolist (split (list 0 1 (1+ fox) (- (length line) 2) (1- (length line))
+                           (length line)))
+        (agent-log-test--with-open-log key (concat hello (substring line 0 split))
+          (agent-log-test--log-gets (substring line split))
+          (should (= (agent-log-test--count "né 🦊 done") 1))
+          (agent-log-test--should-match-log)
+          (should (= agent-log-test--renders 0)))))))
+
+(ert-deftest agent-log-test-live-update/codex-turn-is-one-turn ()
+  "The records of one turn of Codex share one heading as they come."
+  (agent-log-test--with-open-log 'codex (agent-log-test--said 'codex "user" "Hello")
+    (cl-loop for line in (agent-log-test--codex-turn)
+             ;; What follows the result of a tool is a turn of its own.
+             for headings in '(1 1 1 2)
+             do (agent-log-test--log-gets line)
+             (agent-log-test--should-match-log)
+             (should (= (agent-log-test--count "## Assistant — ") headings)))
+    (agent-log-test--log-gets (agent-log-test--said 'codex "assistant" "More"))
+    (agent-log-test--log-gets (agent-log-test--said 'codex "user" "Thanks"))
+    (agent-log-test--should-match-log)
+    (should (= (agent-log-test--count "## Assistant — ") 2))
+    (should (= (agent-log-test--count "One file") 1))
+    (should (= agent-log-test--renders 0))))
+
+(ert-deftest agent-log-test-live-update/redacts ()
+  "Secrets in what a log gets stay out of the buffer and the file."
+  (let ((secret (concat "ghp_" (make-string 36 ?a))))
+    (agent-log-test--with-open-log 'codex (agent-log-test--said 'codex "user" "Hello")
+      (dolist (line (agent-log-test--codex-turn))
+        (agent-log-test--log-gets line))
+      (agent-log-test--log-gets
+       (agent-log-test--said 'codex "assistant" (concat "Key " secret)))
+      (should (= (agent-log-test--count secret) 0))
+      (should (= (agent-log-test--count "Key [REDACTED:github-token") 1))
+      (agent-log-test--should-match-log)
+      (should (= agent-log-test--renders 0)))))
+
+(ert-deftest agent-log-test-live-update/shows-sections-as-configured ()
+  "What a log gets is collapsed or hidden like the rest of the buffer."
+  (dolist (show '(visible collapsed hidden))
+    (let ((agent-log-show-tools show)
+          (agent-log-show-thinking show))
+      (agent-log-test--with-open-log 'codex (agent-log-test--said 'codex "user" "Hello")
+        (dolist (line (agent-log-test--codex-turn))
+          (agent-log-test--log-gets line)
+          (let ((live (agent-log-test--visible-text)))
+            (agent-log--collapse-as-configured)
+            (should (equal live (agent-log-test--visible-text)))))
+        (let ((text (agent-log-test--visible-text)))
+          (should (string-search "One file" text))
+          (should (eq (and (string-search "#### Thinking" text) t)
+                      (not (eq show 'hidden))))
+          (should (eq (and (string-search "Thinking hard" text) t)
+                      (eq show 'visible))))))))
+
+(ert-deftest agent-log-test-live-update/keeps-sections-open ()
+  "A section that was expanded by hand stays open when the log grows."
+  (let ((agent-log-show-tools 'collapsed)
+        (agent-log-show-thinking 'collapsed))
+    (agent-log-test--with-open-log 'codex
+        (apply #'concat (agent-log-test--said 'codex "user" "Hello")
+               (butlast (agent-log-test--codex-turn)))
+      (goto-char (point-min))
+      (re-search-forward "^#### Thinking")
+      (agent-log-toggle-section)
+      (should (string-search "Thinking hard" (agent-log-test--visible-text)))
+      (agent-log-test--log-gets (car (last (agent-log-test--codex-turn))))
+      (agent-log-test--log-gets (agent-log-test--said 'codex "user" "Thanks"))
+      (let ((text (agent-log-test--visible-text)))
+        (should (string-search "Thinking hard" text))
+        (should (string-search "Thanks" text))
+        (should-not (string-search "file.txt" text))))))
+
+(ert-deftest agent-log-test-live-update/point ()
+  "Point stays on its text, or at the end when it was there."
+  (dolist (line (cdr (agent-log-test--codex-turn)))
+    (agent-log-test--with-open-log 'codex
+        (concat (agent-log-test--said 'codex "user" "Hello")
+                (car (agent-log-test--codex-turn)))
+      (goto-char (point-min))
+      (search-forward "Thinking ha")
+      (agent-log-test--log-gets line)
+      (should (looking-back "Thinking ha" (pos-bol)))
+      (goto-char (point-max))
+      (agent-log-test--log-gets (agent-log-test--said 'codex "user" "More"))
+      (should (eobp)))))
+
+(ert-deftest agent-log-test-live-update/narrowed ()
+  "A buffer that shows only a part of its text is brought up to date too."
+  (agent-log-test--with-open-log 'claude-code
+      (agent-log-test--said 'claude-code "user" "Hello")
+    (goto-char (point-min))
+    (narrow-to-region (point) (line-end-position))
+    (let ((shown (buffer-string)))
+      (agent-log-test--log-gets (agent-log-test--said 'claude-code "assistant" "Hi"))
+      (should (equal (buffer-string) shown)))
+    (widen)
+    (agent-log-test--should-match-log)
+    (should (= agent-log-test--renders 0))))
+
+(ert-deftest agent-log-test-live-update/file-changed-above ()
+  "A rendered file that another program changed above the last turn is updated.
+Emacs does not ask about it."
+  (agent-log-test--with-open-log 'claude-code
+      (agent-log-test--said 'claude-code "user" "Hello")
+    (let ((text (agent-log-test--file-text agent-log--rendered-file)))
+      (agent-log-test--write-bytes agent-log--rendered-file
+                                   (concat "<!-- new -->\n" text)))
+    (set-file-times agent-log--rendered-file (time-subtract nil 100))
+    (agent-log-test--log-gets (agent-log-test--said 'claude-code "assistant" "Hi"))
+    (should (= (agent-log-test--count "Hi\n") 1))
+    (should (equal (agent-log-test--file-text agent-log--rendered-file)
+                   (concat "<!-- new -->\n" (buffer-string))))
+    (should (verify-visited-file-modtime))
+    (should (= agent-log-test--renders 0))))
+
+(ert-deftest agent-log-test-live-update/log-replaced ()
+  "A log that was rewritten is rendered again, and then grows as before."
+  (dolist (new `(,(agent-log-test--said 'claude-code "user" "Bye")
+                 ,(apply #'concat
+                         (make-list 9 (agent-log-test--said
+                                       'claude-code "user" "Longer than before")))
+                 "\n"))
+    (agent-log-test--with-open-log 'claude-code
+        (concat (agent-log-test--said 'claude-code "user" "Hello")
+                (agent-log-test--said 'claude-code "assistant" "Hi"))
+      (agent-log-test--write-bytes log new)
+      (agent-log--handle-file-change)
+      (agent-log-test--should-match-log)
+      (should (= agent-log-test--renders 1))
+      (agent-log-test--log-gets (agent-log-test--said 'claude-code "user" "More"))
+      (agent-log-test--log-gets (agent-log-test--said 'claude-code "user" "Most"))
+      (agent-log-test--should-match-log)
+      (should (= agent-log-test--renders (if (equal new "\n") 2 1))))))
+
+(ert-deftest agent-log-test-live-update/log-rewritten-to-fit ()
+  "A rewritten log is noticed also when its records end where they did.
+Here the first record is longer than it was, and the last shorter, so
+that the last turn starts elsewhere."
+  (cl-flet ((bytes (first last)
+              (concat (agent-log-test--said 'claude-code "user" first)
+                      (agent-log-test--said 'claude-code "user" "Two")
+                      (agent-log-test--line :type "progress" :cwd last))))
+    (agent-log-test--with-open-log 'claude-code (bytes "Secret" "/project")
+      (should (= (string-bytes (bytes "Secret" "/project"))
+                 (string-bytes (bytes "Redacted" "/proje"))))
+      (agent-log-test--write-bytes log (bytes "Redacted" "/proje"))
+      (agent-log-test--log-gets (agent-log-test--said 'claude-code "assistant" "Hi"))
+      (should (= (agent-log-test--count "Secret") 0))
+      (agent-log-test--should-match-log)
+      (should (= agent-log-test--renders 1)))))
+
+(ert-deftest agent-log-test-live-update/no-turn-to-build-on ()
+  "Without a message, or with an old index, the first update renders afresh."
+  (agent-log-test--with-open-log 'claude-code
+      (agent-log-test--line :type "progress" :cwd "/p")
+    (agent-log-test--log-gets (agent-log-test--said 'claude-code "user" "Hello"))
+    (agent-log-test--should-match-log)
+    (agent-log-test--log-gets (agent-log-test--said 'claude-code "user" "More"))
+    (agent-log-test--should-match-log)
+    (should (= agent-log-test--renders 1)))
+  (agent-log-test--with-open-log 'claude-code
+      (agent-log-test--said 'claude-code "user" "Hello")
+    (agent-log--set-offsets
+     (list :jsonl-size (file-attribute-size (file-attributes log))))
+    (agent-log-test--log-gets (agent-log-test--said 'claude-code "user" "More"))
+    (agent-log-test--log-gets (agent-log-test--said 'claude-code "user" "Most"))
+    (agent-log-test--should-match-log)
+    (should (= agent-log-test--renders 1))))
+
+(ert-deftest agent-log-test-live-update/waits-for-rest-of-record ()
+  "Part of a record alone never makes a log be rendered again."
+  (agent-log-test--with-open-log 'claude-code
+      (agent-log-test--line :type "progress" :cwd "/p")
+    (dolist (part '("{\"type\":" "\"user\"," "\"message\":"))
+      (agent-log-test--log-gets part))
+    (should (= agent-log-test--renders 0))))
+
+(ert-deftest agent-log-test-live-update/text-does-not-match ()
+  "A changed setting makes one whole render; text that never matches, a stop."
+  (cl-flet ((result (text)
+              (agent-log-test--item :type "function_call_output" :call_id "c1"
+                                    :output text)))
+    (agent-log-test--with-open-log 'codex
+        (concat (agent-log-test--said 'codex "user" "Hello") (result "result 1"))
+      (let ((agent-log-max-tool-result-length 3))
+        (dolist (text '("result 2" "result 3"))
+          (agent-log-test--log-gets (result text))
+          (agent-log-test--should-match-log)
+          (should (= agent-log-test--renders 1))))
+      (let ((render (symbol-function 'agent-log--ensure-rendered))
+            messages)
+        (cl-letf (((symbol-function 'agent-log--ensure-rendered)
+                   ;; As if the other process did not have the same settings.
+                   (lambda (&rest args)
+                     (let ((agent-log-max-tool-result-length 5))
+                       (apply render args))))
+                  ((symbol-function 'message)
+                   (lambda (format &rest args)
+                     (push (apply #'format format args) messages))))
+          (dotimes (_ 4)
+            (agent-log-test--log-gets (result "result"))))
+        (should (= agent-log-test--renders 2))
+        (should (= (length messages) 1))
+        (should (string-match-p "stopped updating .*press g" (car messages))))
+      (agent-log-refresh)
+      (agent-log-test--log-gets (result "last result"))
+      (agent-log-test--should-match-log)
+      (should (= agent-log-test--renders 2)))))
+
+(ert-deftest agent-log-test-live-update/failed-write ()
+  "When the file cannot be written nothing changes, and the next update helps."
+  (agent-log-test--with-open-log 'claude-code
+      (agent-log-test--said 'claude-code "user" "Hello")
+    (let ((before (buffer-string))
+          (offset agent-log--file-offset)
+          (inhibit-message t))
+      (agent-log-test--write-bytes
+       log (agent-log-test--said 'claude-code "assistant" "Hi") t)
+      (cl-letf (((symbol-function 'write-region)
+                 (lambda (&rest _) (signal 'file-error '("No space left")))))
+        (agent-log--handle-file-change))
+      (should (equal (buffer-string) before))
+      (should (= agent-log--file-offset offset))
+      (agent-log--handle-file-change)
+      (should (= (agent-log-test--count "## Assistant — ") 1))
+      (agent-log-test--should-match-log)
+      (should (= agent-log-test--renders 0)))))
+
+(ert-deftest agent-log-test-live-update/file-moves ()
+  "When the rendered file gets another name, the buffer follows it."
+  (agent-log-test--with-open-log 'claude-code
+      (agent-log-test--said 'claude-code "user" "Hello")
+    (let ((old agent-log--rendered-file)
+          (metadata (agent-log-test--log-metadata 'claude-code log "New"))
+          (more (agent-log-test--said 'claude-code "user" "More"))
+          new)
+      (agent-log-test--log-gets (agent-log-test--said 'claude-code "assistant" "Hi"))
+      (setq new (agent-log--ensure-rendered "s" metadata))
+      (should-not (equal new old))
+      (should-not (file-exists-p old))
+      (should (equal agent-log--rendered-file new))
+      (should (equal buffer-file-name new))
+      (should (eq major-mode 'agent-log-mode))
+      (agent-log-test--log-gets more)
+      (agent-log-test--should-match-log)
+      (should (agent-log--rendered-owner-matches-p new "s" agent-log--backend))
+      (kill-buffer buffer)
+      (let ((size (file-attribute-size (file-attributes log))))
+        (should (equal (agent-log--render-fields
+                        (gethash "s" (agent-log--read-index)))
+                       (list :file new :jsonl-size size
+                             :jsonl-turn (- size (length more))))))
+      (should (equal (agent-log--ensure-rendered "s" metadata) new)))))
+
+(ert-deftest agent-log-test-live-update/close-and-reopen ()
+  "Closing puts in the index what the file holds, and only if that changed."
+  (agent-log-test--with-open-log 'claude-code
+      (agent-log-test--said 'claude-code "user" "Hello")
+    (let ((write (symbol-function 'agent-log--write-index))
+          (writes 0))
+      (cl-letf (((symbol-function 'agent-log--write-index)
+                 (lambda (index) (cl-incf writes) (funcall write index))))
+        (kill-buffer buffer)
+        (should (= writes 0))
+        (with-current-buffer (agent-log-test--open-log 'claude-code log)
+          (agent-log-test--log-gets
+           (agent-log-test--said 'claude-code "assistant" "Hi"))
+          (kill-buffer))
+        (should (= writes 1)))
+      (cl-letf (((symbol-function 'agent-log--render-to-file)
+                 (lambda (&rest _) (ert-fail "Rendered a current file again"))))
+        (setq buffer (agent-log-test--open-log 'claude-code log)))
+      (with-current-buffer buffer
+        (agent-log-test--log-gets (agent-log-test--said 'claude-code "user" "More"))
+        (agent-log-test--should-match-log)
+        (should (= agent-log-test--renders 0))
+        (kill-buffer))
+      (agent-log-test--write-bytes
+       log (agent-log-test--said 'claude-code "user" "While closed") t)
+      (with-current-buffer (setq buffer (agent-log-test--open-log 'claude-code log))
+        (should (= (agent-log-test--count "While closed") 1))
+        (agent-log-test--should-match-log)))))
+
+(ert-deftest agent-log-test-open-rendered/file-changed ()
+  "Opening a log again shows its file as it is now, without asking."
+  (agent-log-test--with-open-log 'claude-code
+      (agent-log-test--said 'claude-code "user" "Hello")
+    (let ((index (agent-log--read-index)))
+      (agent-log--index-merge
+       index "s" '(:summary "A greeting" :summary-oneline "A greeting"))
+      (agent-log--write-index index)
+      (agent-log--update-rendered-summary-file "s" index)
+      (set-file-times agent-log--rendered-file (time-add nil 10)))
+    (cl-letf (((symbol-function 'yes-or-no-p)
+               (lambda (prompt) (ert-fail prompt))))
+      (should (eq (agent-log-test--open-log 'claude-code log) buffer))
+      (should (= (agent-log-test--count "**Summary**: A greeting") 1))
+      (agent-log-test--log-gets (agent-log-test--said 'claude-code "user" "More"))
+      (agent-log-test--should-match-log))))
+
+(ert-deftest agent-log-test-refresh/log-grew ()
+  "Refreshing renders the log afresh, without asking, and updates go on."
+  (agent-log-test--with-open-log 'codex (agent-log-test--said 'codex "user" "Hello")
+    (cl-letf (((symbol-function 'yes-or-no-p) (lambda (prompt) (ert-fail prompt)))
+              ((symbol-function 'ask-user-about-supersession-threat)
+               (lambda (file) (ert-fail file))))
+      (agent-log-test--write-bytes
+       log (apply #'concat (butlast (agent-log-test--codex-turn))) t)
+      (agent-log-refresh)
+      (agent-log-test--should-match-log)
+      (agent-log-test--log-gets (car (last (agent-log-test--codex-turn))))
+      (agent-log-test--should-match-log)
+      (should (= (agent-log-test--count "One file") 1))
+      (should (= agent-log-test--renders 0)))))
+
+(ert-deftest agent-log-test-render-again/outcomes ()
+  "After a render that did not reach the buffer, updates go on or stop."
+  (dolist (err '((agent-log--source-changed) (agent-log--index-changed)
+                 (agent-log--summary-changed) (agent-log--render-superseded)
+                 (error "Boom")))
+    (agent-log-test--with-open-log 'claude-code
+        (agent-log-test--line :type "progress" :cwd "/p")
+      (let ((render (symbol-function 'agent-log--render-session-async))
+            (inhibit-message t)
+            (calls 0))
+        (cl-letf (((symbol-function 'agent-log--render-session-async)
+                   (lambda (session index defer callback)
+                     (if (= (cl-incf calls) 1)
+                         (funcall callback err)
+                       (funcall render session index defer callback)))))
+          (agent-log-test--log-gets (agent-log-test--said 'claude-code "user" "Hello"))
+          (pcase (car err)
+            ('agent-log--render-superseded
+             (should (= calls 1))
+             (should-not agent-log--render-state))
+            ('error
+             (should (eq agent-log--render-state 'failed))
+             (agent-log--handle-file-change)
+             (should (= calls 1)))
+            (_ (agent-log-test--should-match-log)
+               (should (= calls 2)))))))))
+
+(ert-deftest agent-log-test-render-again/overtaken ()
+  "The end of one render says nothing about a later one."
+  (agent-log-test--with-open-log 'claude-code
+      (agent-log-test--line :type "progress" :cwd "/p")
+    (let (callbacks)
+      (cl-letf (((symbol-function 'agent-log--render-session-async)
+                 (lambda (_session _index _defer callback)
+                   (push callback callbacks))))
+        (agent-log-test--log-gets (agent-log-test--line :type "progress" :cwd "/p"))
+        ;; While that is under way nothing more is asked for.
+        (agent-log-test--log-gets (agent-log-test--line :type "progress" :cwd "/p"))
+        (should (= (length callbacks) 1))
+        (agent-log--ensure-rendered "s" (agent-log--buffer-metadata))
+        (should (eq agent-log--render-state 'done))
+        (agent-log-test--log-gets (agent-log-test--line :type "progress" :cwd "/p"))
+        (should (= (length callbacks) 2))
+        (let ((state agent-log--render-state))
+          (dolist (err '(nil (error "Boom")))
+            (funcall (cadr callbacks) err)
+            (should (eq agent-log--render-state state))))))))
+
+(defun agent-log-test--watches ()
+  "Return the number of files being watched."
+  (hash-table-count file-notify-descriptors))
+
+(defun agent-log-test--wait-until (predicate)
+  "Handle file notifications until PREDICATE returns non-nil, or fail."
+  (let ((deadline (+ (float-time) 10)))
+    (while (not (funcall predicate))
+      (when (> (float-time) deadline)
+        (ert-fail "Nothing was noticed in time"))
+      (read-event nil nil 0.02))))
+
+(ert-deftest agent-log-test-watcher/follows-log ()
+  "The buffer follows its log, also when another file takes the log's name."
+  (agent-log-test--with-open-log 'claude-code
+      (agent-log-test--said 'claude-code "user" "Hello")
+    (let ((watches (agent-log-test--watches)))
+      (let ((agent-log-live-update t))
+        (dotimes (_ 3)
+          (agent-log-test--open-log 'claude-code log)
+          (agent-log-refresh)
+          (should (= (agent-log-test--watches) (1+ watches)))))
+      (agent-log-test--write-bytes
+       log (agent-log-test--said 'claude-code "assistant" "Hi") t)
+      (agent-log-test--wait-until (lambda () (= 1 (agent-log-test--count "Hi\n"))))
+      (dolist (text '("Clean" "Clean again"))
+        (agent-log-test--write-bytes
+         (concat log ".new")
+         (apply #'concat
+                (make-list 3 (agent-log-test--said 'claude-code "user" text))))
+        (rename-file (concat log ".new") log t)
+        (agent-log-test--wait-until
+         (lambda () (= 3 (agent-log-test--count (concat text "\n"))))))
+      (agent-log-test--write-bytes
+       log (agent-log-test--said 'claude-code "assistant" "Bye") t)
+      (agent-log-test--wait-until (lambda () (= 1 (agent-log-test--count "Bye\n"))))
+      (agent-log-test--should-match-log)
+      (should (= agent-log-test--renders 2))
+      (should (= (agent-log-test--watches) (1+ watches)))
+      (kill-buffer buffer)
+      (should (= (agent-log-test--watches) watches)))))
+
+(ert-deftest agent-log-test-watcher/late-event ()
+  "The last event of an old watch does not end the one that replaced it.
+The new watch can have the same descriptor as the old."
+  (agent-log-test--with-open-log 'claude-code
+      (agent-log-test--said 'claude-code "user" "Hello")
+    (agent-log--start-watcher)
+    (let ((old agent-log--watcher))
+      (agent-log--start-watcher)
+      (let ((new agent-log--watcher)
+            (watches (agent-log-test--watches)))
+        (setcar old (car new))
+        (agent-log--handle-watch-event old 'stopped)
+        (should (eq agent-log--watcher new))
+        (should (= (agent-log-test--watches) watches))))))
+
+(ert-deftest agent-log-test-watcher/log-moves ()
+  "When a session's log is elsewhere, the buffer shows and follows that one."
+  (agent-log-test--with-open-log 'claude-code
+      (agent-log-test--said 'claude-code "user" "Hello")
+    (agent-log--start-watcher)
+    (let ((new (expand-file-name "new.jsonl" agent-log-test--dir)))
+      (agent-log-test--write-bytes
+       new (concat (agent-log-test--said 'claude-code "user" "Hello")
+                   (agent-log-test--said 'claude-code "assistant" "Moved")))
+      (agent-log--ensure-rendered
+       "s" (agent-log-test--log-metadata 'claude-code new "Hello"))
+      (should (equal agent-log--source-file new))
+      (should (= (agent-log-test--count "Moved") 1))
+      (agent-log-test--write-bytes
+       new (agent-log-test--said 'claude-code "user" "More") t)
+      (agent-log-test--wait-until (lambda () (= 1 (agent-log-test--count "More"))))
+      (agent-log-test--should-match-log))))
+
+(ert-deftest agent-log-test-watcher/catches-up ()
+  "What the log got before the watch began is not missed."
+  (agent-log-test--with-open-log 'claude-code
+      (agent-log-test--said 'claude-code "user" "Hello")
+    (agent-log-test--write-bytes
+     log (agent-log-test--said 'claude-code "assistant" "Hi") t)
+    (agent-log--start-watcher)
+    (agent-log-test--should-match-log)
+    (should (= (agent-log-test--count "## Assistant — ") 1))))
+
+(ert-deftest agent-log-test-replace-tail ()
+  "The end of the buffer and the file is replaced, or neither is touched."
+  (agent-log-test--with-temp-dir
+    (pcase-dolist
+        (`(,buffer-text ,file-text ,old ,new ,replaced)
+         '(("a\né\n" "a\né\n" "é\n" "é\nñ\n" t)
+           ("a\né\n" "a\né\n" "é\n" "è\nñ\n" t)
+           ("a\né\n" "a\né\n" "" "ñ\n" t)
+           ("a\né\n" "a\né\n" "é\n" "é\n" t)
+           ;; The buffer, or the file, ends in something else.
+           ("a\ne\n" "a\né\n" "é\n" "é\nñ\n" nil)
+           ("a\né\n" "a\ne\n" "é\n" "é\nñ\n" nil)
+           ("\n" "a\né\n" "a\né\n" "a\né\nñ\n" nil)
+           ("a\né\n" "\n" "a\né\n" "a\né\nñ\n" nil)
+           ;; The file would have to become shorter.
+           ("a\néé\n" "a\néé\n" "éé\n" "é\n" nil)))
+      (let ((file (agent-log-test--write-file "s.md" file-text)))
+        (with-temp-buffer
+          (insert buffer-text)
+          (setq buffer-file-name file
+                agent-log--rendered-file file)
+          (set-buffer-modified-p nil)
+          (should (eq (agent-log--replace-tail old new) replaced))
+          (should (equal (buffer-string)
+                         (if replaced
+                             (concat (string-remove-suffix old buffer-text) new)
+                           buffer-text)))
+          (should (equal (agent-log-test--file-text file)
+                         (if replaced
+                             (concat (string-remove-suffix old file-text) new)
+                           file-text)))
+          (set-buffer-modified-p nil)
+          (setq buffer-file-name nil))))))
+
+(ert-deftest agent-log-test-shared-lines ()
+  "Only whole lines that both texts start with count."
+  (pcase-dolist (`(,old ,new ,length)
+                 '(("" "a\n" 0) ("a\n" "b\n" 0) ("a\nb\n" "a\nc\n" 2)
+                   ("a\nb\n" "a\nb\nc\n" 4) ("a\nb\n" "a\nbc\n" 2)
+                   ("a\nb\n" "a\n" 2) ("a\n" "a\n" 2)))
+    (should (= (agent-log--shared-lines old new) length))))
+
+(ert-deftest agent-log-test-rendered-whole-p ()
+  "A render holds all of a log unless a whole line came after it."
+  (agent-log-test--with-temp-dir
+    (let ((log (agent-log-test--write-file
+                "log.jsonl" "{\"a\":1}\n{\"b\":2}\n{\"c\"")))
+      (pcase-dolist (`(,entry ,whole)
+                     '(((:jsonl-size 20 :jsonl-turn 8) t)
+                       ((:jsonl-size 16 :jsonl-turn 8) t)
+                       ((:jsonl-size 16 :jsonl-turn nil) t)
+                       ((:jsonl-size 8 :jsonl-turn 0) nil)
+                       ;; The log was cut.
+                       ((:jsonl-size 21 :jsonl-turn 8) nil)
+                       ;; From a version that stored the size of the log.
+                       ((:jsonl-size 20) t)
+                       ((:jsonl-size 16) nil)
+                       (nil nil)))
+        (ert-info ((format "%S" entry))
+          (should (eq (and (agent-log--rendered-whole-p entry log) t)
+                      whole)))))))
 
 ;;;;; Pending sessions
 
@@ -4696,40 +5156,59 @@ echo area two lines tall."
         (when (and process (process-live-p process))
           (delete-process process))))))
 
-(ert-deftest agent-log-test-render-async/source-changed ()
-  "An append after worker launch prevents stale publication."
-  (agent-log-test--with-temp-dir
-    (let* ((agent-log-rendered-directory
-            (expand-file-name "rendered" agent-log-test--dir))
-           (agent-log--index-cache nil)
-           (agent-log--index-cache-state nil)
-           (source (agent-log-test--write-file "session.jsonl" ""))
-           (session (list "changed" :file source :project "/tmp/async"
-                          :backend agent-log-test--claude-backend))
-           (deadline (+ (float-time) 20))
-           (callbacks 0)
-           failure process)
-      (unwind-protect
-          (progn
-            (setq process
-                  (agent-log--render-session-async
-                   session nil nil
-                   (lambda (err) (setq failure err) (cl-incf callbacks))))
-            (write-region "{}\n" nil source t 'quiet)
-            (while (and (= callbacks 0) (< (float-time) deadline))
-              (accept-process-output nil 0.02))
-            (should (= callbacks 1))
-            (should (string-match-p "source changed"
-                                    (error-message-string failure)))
-            (should-not (gethash "changed" (agent-log--read-index)))
-            (should-not (file-exists-p (car (last (process-command process))))))
-        (when (and process (process-live-p process))
-          (delete-process process))))))
+(ert-deftest agent-log-test-render-async/log-changes-meanwhile ()
+  "A render of a log that grew is published; of one that was replaced, not."
+  (dolist (change '(grown replaced))
+    (agent-log-test--with-temp-dir
+      (let* ((agent-log-rendered-directory
+              (expand-file-name "rendered" agent-log-test--dir))
+             (agent-log--index-cache nil)
+             (agent-log--index-cache-state nil)
+             (hello (agent-log-test--said 'claude-code "user" "Hello"))
+             (source (expand-file-name "session.jsonl" agent-log-test--dir))
+             (session (list "changed" :file source :project "/tmp/async"
+                            :backend (agent-log-test--backend 'claude-code)))
+             (deadline (+ (float-time) 20))
+             (callbacks 0)
+             (publish (symbol-function 'agent-log--publish-worker-render))
+             failure process)
+        (agent-log-test--write-bytes source hello)
+        (unwind-protect
+            (cl-letf (((symbol-function 'agent-log--publish-worker-render)
+                       (lambda (&rest args)
+                         (if (eq change 'grown)
+                             (agent-log-test--write-bytes source hello t)
+                           (agent-log-test--write-bytes
+                            (concat source ".new") (concat hello hello))
+                           (rename-file (concat source ".new") source t))
+                         (apply publish args))))
+              (setq process
+                    (agent-log--render-session-async
+                     session nil nil
+                     (lambda (err) (setq failure err) (cl-incf callbacks))))
+              (while (and (= callbacks 0) (< (float-time) deadline))
+                (accept-process-output nil 0.02))
+              (should (= callbacks 1))
+              (let ((entry (gethash "changed" (agent-log--read-index))))
+                (if (eq change 'grown)
+                    (progn
+                      (should-not failure)
+                      (should (= (plist-get entry :jsonl-size) (length hello)))
+                      (should (= (plist-get entry :jsonl-turn) 0))
+                      (should (agent-log--pending-sessions
+                               (list session) (agent-log--read-index))))
+                  (should (equal failure '(agent-log--source-changed)))
+                  (should-not entry)))
+              (should-not (file-exists-p
+                           (car (last (process-command process))))))
+          (when (and process (process-live-p process))
+            (delete-process process)))))))
 
 (ert-deftest agent-log-test-sync-session/quiet-unless-failure ()
   "Automatic sync echoes only failures the user may need to act on."
   (dolist (case '((nil nil nil)
-                  ((agent-log--source-changed) t "still writing")
+                  ((agent-log--source-changed) t "replaced.*render deferred")
+                  ((agent-log--render-superseded) t "superseded.*render deferred")
                   ((error "Boom") nil "Failed to render s: Boom")))
     (let ((messages nil)
           (called nil))
@@ -4879,29 +5358,17 @@ echo area two lines tall."
       (puthash "raced" '(:file "old.md" :jsonl-size 1) baseline)
       (puthash "raced" '(:file "archive.md" :jsonl-size 2) working)
       (puthash "raced" '(:file "newer.md" :jsonl-size 3) fresh)
-      (puthash "normal" '(:file "normal.md" :jsonl-size 4) working)
+      (puthash "normal" '(:file "normal.md" :jsonl-size 4 :jsonl-turn 2) working)
       (puthash "normal" '(:summary "Concurrent summary") fresh)
       (agent-log--write-index fresh)
       (agent-log--commit-sync-index
        working '(("raced") ("normal")) baseline)
       (let ((result (agent-log--read-index-strict)))
         (should (equal (gethash "raced" result) (gethash "raced" fresh)))
-        (should (equal (plist-get (gethash "normal" result) :file) "normal.md"))
+        (should (equal (agent-log--render-fields (gethash "normal" result))
+                       '(:file "normal.md" :jsonl-size 4 :jsonl-turn 2)))
         (should (equal (plist-get (gethash "normal" result) :summary)
                        "Concurrent summary"))))))
-
-;;;;; Append to file
-
-(ert-deftest agent-log-test-append-to-file ()
-  "Appends text to a file."
-  (agent-log-test--with-temp-dir
-    (let ((path (expand-file-name "test.md" agent-log-test--dir)))
-      (with-temp-file path (insert "first\n"))
-      (agent-log--append-to-file path "second\n")
-      (let ((content (with-temp-buffer
-                       (insert-file-contents path)
-                       (buffer-string))))
-        (should (equal content "first\nsecond\n"))))))
 
 ;;;;; Preserve order table
 
@@ -6262,8 +6729,9 @@ when the buffer already knows which session it holds."
                            :timestamp 1775066400000
                            :project "/tmp/project"
                            :display ""
+                           :rendered-file output-path
                            :backend agent-log-test--codex-backend)))
-      (agent-log--render-to-file "abc" metadata output-path)
+      (agent-log--render-to-file "abc" metadata)
       (let ((content (with-temp-buffer
                        (insert-file-contents output-path)
                        (buffer-string))))
@@ -6347,11 +6815,9 @@ when the buffer already knows which session it holds."
              "\"content\":\"This line should not be parsed\"}}\n"))
            (path (agent-log-test--write-file "s1.jsonl" jsonl-content))
            (calls 0))
-      (cl-letf (((symbol-function 'agent-log--parse-json-line)
-                 (lambda (line)
-                   (cl-incf calls)
-                   (json-parse-string line :object-type 'plist
-                                      :array-type 'list))))
+      (cl-letf* ((parse (symbol-function 'agent-transcript-parse-line))
+                 ((symbol-function 'agent-transcript-parse-line)
+                  (lambda (line) (cl-incf calls) (funcall parse line))))
         (agent-log--conversation-text-from-file
          path agent-log-test--claude-backend)
         (should (= calls 1))))))

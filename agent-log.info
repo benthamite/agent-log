@@ -162,9 +162,8 @@ without any special integration.
      re-rendering files that have not changed (*note Sync and rendering:
      Sync and rendering.).
    • *Live updates*.  For active sessions, a ‘file-notify’ watcher
-     detects JSONL changes and appends new entries to both the ‘.md’
-     file on disk and the open buffer in real time (*note Live updates:
-     Live updates.).
+     detects JSONL changes and brings both the ‘.md’ file on disk and
+     the open buffer up to date (*note Live updates: Live updates.).
    • *Outline navigation*.  Rendered buffers use ‘outline-minor-mode’
      for folding tool calls, thinking blocks, and tool results.
      Dedicated keybindings jump between conversation turns (*note
@@ -188,10 +187,11 @@ without any special integration.
      ‘claude-code’ for Claude Code) (*note Session resumption: Session
      resumption.).
 
-   The package requires Emacs 29.1 or later, markdown-mode
-(https://jblevins.org/projects/markdown-mode/) 2.6 or later, and
-transient (https://github.com/magit/transient) 0.13.3 or later.  The
-optional summary feature requires either gptel
+   The package requires Emacs 29.1 or later, agent-transcript
+(https://github.com/benthamite/agent-transcript) 0.1.0 or later,
+markdown-mode (https://jblevins.org/projects/markdown-mode/) 2.6 or
+later, and transient (https://github.com/magit/transient) 0.13.3 or
+later.  The optional summary feature requires either gptel
 (https://github.com/karthink/gptel) or a logged-in Claude Code or Codex
 command-line tool (*note Summary generation options: Summary generation
 (1).).  Session resumption for Claude Code sessions requires claude-code
@@ -218,8 +218,8 @@ File: agent-log.info,  Node: Manual installation,  Next: Installation with use-p
 2.1 Manual installation
 =======================
 
-Clone the repository to a directory on your Emacs load path and add the
-following to your init file:
+Clone the repository and that of ‘agent-transcript’ to directories on
+your Emacs load path, and add the following to your init file:
 
      (require 'agent-log)
 
@@ -230,21 +230,30 @@ File: agent-log.info,  Node: Installation with use-package,  Prev: Manual instal
 =================================
 
 If you use ‘use-package’, add one of the following snippets to your init
-file:
+file.  Each also installs ‘agent-transcript’, which is not in a package
+archive:
 
      ;; with vc
+     (use-package agent-transcript
+       :vc (:url "https://github.com/benthamite/agent-transcript"))
      (use-package agent-log
        :vc (:url "https://github.com/benthamite/agent-log"))
 
      ;; with elpaca
+     (use-package agent-transcript
+       :ensure (:host github :repo "benthamite/agent-transcript"))
      (use-package agent-log
        :ensure (:host github :repo "benthamite/agent-log"))
 
      ;; with straight
+     (use-package agent-transcript
+       :straight (:host github :repo "benthamite/agent-transcript"))
      (use-package agent-log
        :straight (:host github :repo "benthamite/agent-log"))
 
      ;; with quelpa
+     (use-package agent-transcript
+       :quelpa (agent-transcript :fetcher github :repo "benthamite/agent-transcript"))
      (use-package agent-log
        :quelpa (agent-log :fetcher github :repo "benthamite/agent-log"))
 
@@ -467,11 +476,13 @@ File: agent-log.info,  Node: Live updates,  Next: Summary generation (1),  Prev:
 
 The user option ‘agent-log-live-update’ controls whether the package
 watches the source JSONL file for changes when a rendered buffer is
-open.  When non-‘nil’ (the default), a ‘file-notify’ watcher detects new
-entries appended to the JSONL file and renders them into both the open
-buffer and the ‘.md’ file on disk.  This means you can have a rendered
-log open alongside an active coding agent session and see new turns
-appear as they happen.
+open.  When non-‘nil’ (the default), a ‘file-notify’ watcher detects
+what the JSONL file gets and renders it into both the open buffer and
+the ‘.md’ file on disk.  This means you can have a rendered log open
+alongside an active coding agent session and see new turns appear as
+they happen.  The result is the same as that of rendering the whole log
+again, and it goes on after the session's log is redacted or otherwise
+replaced (*note Live update mechanism: Live update mechanism.).
 
    Set this to ‘nil’ if you experience performance issues with file
 watching, or if you are on a system where ‘file-notify’ is not reliable
@@ -1386,7 +1397,7 @@ Redaction is applied at two layers:
      ‘agent-log--render-entry’, so every rendered entry passes through
      the redactor on its way to the Markdown file.  Covers both the
      full-render path (‘agent-log--render-to-file’) and the live-update
-     path (‘agent-log--append-rendered-line’).
+     path (‘agent-log--update-last-turn’).
   2. _Source-level_ via ‘agent-log-redact-scrub-jsonl’, which walks each
      .jsonl under ‘agent-log-redact-jsonl-roots’ (Claude Code's
      ‘~/.claude/projects/’, Codex's ‘~/.codex/sessions/’), parses each
@@ -1907,12 +1918,28 @@ File: agent-log.info,  Node: Live update mechanism,  Prev: Rendering pipeline,  
 
 When ‘agent-log-live-update’ is non-‘nil’ and a rendered buffer is open,
 the package registers a ‘file-notify’ watcher on the source JSONL file.
-When the file grows, the watcher reads only the new bytes (from the
-previously recorded offset to the new file size), handling incomplete
-UTF-8 sequences at chunk boundaries.  New complete lines are parsed and
-rendered incrementally, appended to both the buffer and the ‘.md’ file
-on disk.  Partial lines (those not terminated by a newline) are buffered
-and completed when the next chunk arrives.
+It keeps two byte offsets into that file: where the last record shown
+ends, and where the last turn begins.  They are stored in the index with
+the rendered file, so a later session goes on from them.
+
+   When the file changes, the package reads it from the start of the
+last turn, renders that turn again with whatever followed it, and
+replaces the old text of the turn, in the rendered file first and then
+in the buffer.  Only the lines that differ are written.  Rendering the
+turn again, rather than adding to it, is what keeps a turn whole when
+its records arrive one by one, as Codex writes them.  A record that is
+still being written is left until its line is complete.
+
+   The old text of the turn must be what the buffer and the rendered
+file end with.  If it is not, for instance because secrets were redacted
+from the log or a rendering option changed, the whole log is rendered
+again in a background process, and updates go on from there.  If they
+still do not match after that, updates stop with a message; ‘g’
+(‘agent-log-refresh’) starts them again.
+
+   The watcher survives the log being replaced by another file of the
+same name, as redaction does.  Whenever it starts, the package first
+adds what the log got in the meantime.
 
 
 File: agent-log.info,  Node: Troubleshooting,  Next: Development,  Prev: How it works,  Up: Top
@@ -1946,7 +1973,8 @@ File: agent-log.info,  Node: Rendered files not updating,  Next: Live updates no
 
 If a rendered file appears stale, press ‘g’ (‘agent-log-refresh’) in the
 buffer to force a full re-render (*note Sync and rendering: Sync and
-rendering.).  You can also delete the index file (‘_index.el’ in the
+rendering.).  If the session goes on, this also starts live updates that
+had stopped.  You can also delete the index file (‘_index.el’ in the
 rendered directory) to force re-rendering of all ordinary sessions on
 next access.
 
@@ -2116,57 +2144,57 @@ File: agent-log.info,  Node: Variable index,  Prev: Function index,  Up: Indices
 Tag Table:
 Node: Top229
 Node: Overview1907
-Node: Installation7464
-Node: Manual installation7656
-Node: Installation with use-package7943
-Node: User options8655
-Node: Backend configuration9190
-Node: Directory configuration10535
-Node: Display of thinking and tool sections11966
-Node: Timestamps13761
-Node: Tool output limits14162
-Node: Session browser options15100
-Node: Live updates18615
-Node: Summary generation (1)19432
-Node: AI search options23745
-Node: Commands26061
-Node: Session browsing26388
-Node: Rendered directory34163
-Node: Sync and rendering34737
-Node: Navigation37569
-Node: Section visibility38137
-Node: Copying39009
-Node: Summary generation39487
-Node: Automatic sync and summarization on session end43495
-Node: Session rename49794
-Node: AI search51890
-Node: Session resumption55374
-Node: Agent integration57916
-Node: Secret redaction66030
-Node: Coverage67197
-Node: Integration68479
-Node: Commands (1)70354
-Node: User options (1)74146
-Node: agent-log-mode78482
-Node: agent-log-search-mode80549
-Node: Transient menu81411
-Node: How it works83023
-Node: Backend architecture83290
-Node: Data sources85318
-Node: Claude Code85592
-Node: Codex88490
-Node: Rendered directory structure91439
-Node: Rendering pipeline93865
-Node: Live update mechanism95976
-Node: Troubleshooting96688
-Node: No sessions found96917
-Node: Rendered files not updating97429
-Node: Live updates not working97942
-Node: Development98396
-Node: License98693
-Node: Indices98821
-Node: Function index98958
-Node: Variable index101522
+Node: Installation7523
+Node: Manual installation7715
+Node: Installation with use-package8038
+Node: User options9260
+Node: Backend configuration9795
+Node: Directory configuration11140
+Node: Display of thinking and tool sections12571
+Node: Timestamps14366
+Node: Tool output limits14767
+Node: Session browser options15705
+Node: Live updates19220
+Node: Summary generation (1)20215
+Node: AI search options24528
+Node: Commands26844
+Node: Session browsing27171
+Node: Rendered directory34946
+Node: Sync and rendering35520
+Node: Navigation38352
+Node: Section visibility38920
+Node: Copying39792
+Node: Summary generation40270
+Node: Automatic sync and summarization on session end44278
+Node: Session rename50577
+Node: AI search52673
+Node: Session resumption56157
+Node: Agent integration58699
+Node: Secret redaction66813
+Node: Coverage67980
+Node: Integration69262
+Node: Commands (1)71133
+Node: User options (1)74925
+Node: agent-log-mode79261
+Node: agent-log-search-mode81328
+Node: Transient menu82190
+Node: How it works83802
+Node: Backend architecture84069
+Node: Data sources86097
+Node: Claude Code86371
+Node: Codex89269
+Node: Rendered directory structure92218
+Node: Rendering pipeline94644
+Node: Live update mechanism96755
+Node: Troubleshooting98316
+Node: No sessions found98545
+Node: Rendered files not updating99057
+Node: Live updates not working99643
+Node: Development100097
+Node: License100394
+Node: Indices100522
+Node: Function index100659
+Node: Variable index103223
 
 End Tag Table
 
