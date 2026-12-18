@@ -3263,6 +3263,22 @@ Summary runs save none, but a print-mode transcript records the
     (should (eql (plist-get result :exit) 3))
     (should (string-match-p "not logged in" (plist-get result :stderr)))))
 
+(ert-deftest agent-log-test-summary-cli-start/ends-before-its-input ()
+  "A run that ends before it gets its input still reports its own failure."
+  (dolist (input '(nil "hello"))
+    (let* ((start (symbol-function 'make-process))
+           (result
+            (cl-letf (((symbol-function 'make-process)
+                       (lambda (&rest args)
+                         (prog1 (apply start args)
+                           ;; Let it end without Emacs attending to it.
+                           (call-process "sleep" nil nil nil "0.3")))))
+              (agent-log-test--cli-start-and-wait
+               '("sh" "-c" "echo 'not logged in' >&2; exit 3") input))))
+      (should (eql (plist-get result :exit) 3))
+      (should (string-match-p "not logged in" (plist-get result :stderr)))
+      (should-not (agent-log-test--summary-cli-leftovers)))))
+
 (ert-deftest agent-log-test-summary-cli-start/timeout ()
   "A run that outlives the timeout is killed and reported as timed out."
   (let* ((agent-log-summary-cli-timeout 0.2)

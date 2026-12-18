@@ -4836,9 +4836,7 @@ a timer."
           (process-put process 'agent-log-timer
                        (run-at-time agent-log-summary-cli-timeout nil
                                     #'agent-log--summary-cli-stop process))
-          (when input
-            (process-send-string process input))
-          (process-send-eof process)
+          (agent-log--summary-cli-send process input)
           process)
       (error
        (if (processp process)
@@ -4855,6 +4853,16 @@ a timer."
                           :stderr (format "%s: %s" (car command)
                                           (error-message-string err))))
        nil))))
+
+(defun agent-log--summary-cli-send (process input)
+  "Send INPUT, unless nil, to summary PROCESS and close its standard input.
+A process may end before it has read its input, for instance because the
+user is not logged in.  Sending then fails, and that error is ignored:
+the sentinel reports how the process ended, which says why."
+  (ignore-errors
+    (when input
+      (process-send-string process input))
+    (process-send-eof process)))
 
 (defun agent-log--summary-cli-sentinel (process _event)
   "Pass the result of summary PROCESS to its callback once it has ended."
