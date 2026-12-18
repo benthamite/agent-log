@@ -4,7 +4,7 @@
 
 ;; Author: Pablo Stafforini
 ;; URL: https://github.com/benthamite/agent-log
-;; Version: 0.5.0
+;; Version: 0.5.1
 ;; Package-Requires: ((emacs "29.1") (agent-transcript "0.1.0") (markdown-mode "2.6") (transient "0.13.3"))
 ;; Keywords: tools
 
